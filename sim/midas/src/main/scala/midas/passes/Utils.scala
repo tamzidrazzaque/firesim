@@ -30,14 +30,10 @@ object Utils {
       case Some(dir) => new File(dir, name)
       case None      => new File(name)
     }
-    val writer  = new java.io.FileWriter(file)
-    val emitter = state.form match {
-      case LowForm  => new LowFirrtlEmitter
-      case MidForm  => new MiddleFirrtlEmitter
-      case HighForm => new HighFirrtlEmitter
-      case _        => throw new RuntimeException("Cannot select emitter for unrecognized form.")
-    }
-    emitter.emit(state, writer)
+    // Every FIRRTL emitter just serializes the circuit; stream it, since a large circuit's text exceeds the JVM's
+    // 2 GiB String limit
+    val writer  = new java.io.BufferedWriter(new java.io.FileWriter(file))
+    Serializer.lazily(state.circuit).foreach(writer.write)
     writer.close
   }
 }

@@ -30,7 +30,9 @@
 ################################################################################
 
 # Scala invocation options
-JAVA_HEAP_SIZE ?= 16G
+# 16G is too small for large targets: the 2-cluster Radiance HBM design (1.6 GB .fir) runs out of heap in
+# both the --emit-legacy-sfc elaboration and Golden Gate. Override with JAVA_HEAP_SIZE=... in the environment.
+JAVA_HEAP_SIZE ?= 128G
 # Disable the SBT supershell as interacts poorly with scalatest output and breaks
 # the runtime config generator.
 export JAVA_TOOL_OPTIONS ?= -Xmx$(JAVA_HEAP_SIZE) -Xss8M -Djava.io.tmpdir=$(firesim_base_dir)/.java_tmp

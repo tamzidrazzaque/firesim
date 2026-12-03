@@ -51,6 +51,14 @@ foreach addFile [list \
   }
 }
 
+# Headers exported by target blackboxes (for example CVFPU's registers.svh)
+# are staged beside FireSim-generated.sv. Keep them as includes, not RTL units.
+set_property include_dirs [list ${root_dir}/design] [current_fileset]
+foreach header [glob -nocomplain ${root_dir}/design/*.svh] {
+  add_files -norecurse $header
+  set_property file_type {SystemVerilog Header} [get_files $header]
+}
+
 set desired_host_frequency $ifrequency
 set strategy $istrategy
 

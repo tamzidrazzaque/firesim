@@ -61,6 +61,7 @@ $(repo_state): $(simulator_verilog) $(fpga_work_dir)/stamp
 
 $(fpga_delivery_dir)/$(BASE_FILE_NAME)%: $(simulator_verilog) $(fpga_work_dir)/stamp
 	cp -f $(GENERATED_DIR)/*.ipgen.tcl $(@D) || true
+	cp -f $(GENERATED_DIR)/*.svh $(@D) 2>/dev/null || true # blackbox headers (e.g. CVFPU's registers.svh)
 	cp -f $(GENERATED_DIR)/$(@F) $@
 
 $(fpga_driver_dir)/$(BASE_FILE_NAME)%: $(simulator_verilog) $(fpga_work_dir)/stamp
