@@ -33,6 +33,15 @@ class FASEDTargetIO(nastiParams: NastiParameters) extends Bundle {
 }
 
 class FASEDBridge(argument: CompleteConfig) extends BlackBox with Bridge[HostPortIO[FASEDTargetIO]] {
+  // One extmodule definition per distinct AXI4 port geometry.  FIRRTL requires extmodules that
+  // share a defname to have identical ports, and multi-channel targets whose channels differ in
+  // size (e.g. Radiance's WithRadianceRegionMem: a 2 GiB host region next to 512 MiB GPU regions)
+  // instantiate FASED bridges with different address widths.  Without this, Golden Gate fails
+  // with CheckHighFormLike$DefnameDifferentPortsException.
+  override def desiredName: String = {
+    val w = argument.axi4Widths
+    s"FASEDBridge_a${w.addrBits}d${w.dataBits}i${w.idBits}"
+  }
   val moduleName     = "midas.models.FASEDMemoryTimingModel"
   val io             = IO(new FASEDTargetIO(argument.axi4Widths))
   val bridgeIO       = HostPort(io)

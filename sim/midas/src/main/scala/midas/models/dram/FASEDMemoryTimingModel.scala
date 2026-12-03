@@ -249,6 +249,13 @@ class FASEDMemoryTimingModel(completeConfig: firesim.lib.bridges.CompleteConfig,
   // Begin: Implementation of UsesHostDRAM
   val hostWidthBytes   = p(MemNastiKey).dataBits / 8
   val targetWidthBytes = p(NastiKey).dataBits / 8
+  // The xbar's other slave is this bridge's host-DRAM path, which FPGATop gives the address range of the whole memory
+  // region, i.e. every bridge sharing it (Radiance's region ports together span more than any one port's AXI width).
+  // That range isn't known here, so put the error device above any physical address.
+  private def errorDeviceBase: BigInt = {
+    val top = (cfg.targetAddressSpace.map(a => a.base + a.mask + 1) :+ (BigInt(1) << 56)).max
+    BigInt(1) << log2Ceil(top)
+  }
   val memoryMasterNode = if (hostWidthBytes == targetWidthBytes) {
     toHostDRAMNode
   } else {
@@ -257,7 +264,7 @@ class FASEDMemoryTimingModel(completeConfig: firesim.lib.bridges.CompleteConfig,
     val error = LazyModule(
       new TLError(
         DevNullParams(
-          Seq(AddressSet(BigInt(1) << p(NastiKey).addrBits, 0xff)),
+          Seq(AddressSet(errorDeviceBase, 0xff)),
           maxAtomic   = 1,
           maxTransfer = p(HostMemChannelKey).maxXferBytes,
         ),
