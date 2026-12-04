@@ -24,9 +24,12 @@ class XactionSchedulerIO(nastiParams: NastiParameters, val cfg: BaseConfig)(impl
   val pendingAWReq = Input(UInt((cfg.maxWrites + 1).W))
 }
 
-class UnifiedFIFOXactionScheduler(nastiParams: NastiParameters, depth: Int, cfg: BaseConfig)(implicit p: Parameters)
-    extends Module {
+abstract class XactionScheduler(nastiParams: NastiParameters, cfg: BaseConfig)(implicit p: Parameters) extends Module {
   val io = IO(new XactionSchedulerIO(nastiParams, cfg))
+}
+
+class UnifiedFIFOXactionScheduler(nastiParams: NastiParameters, depth: Int, cfg: BaseConfig)(implicit p: Parameters)
+    extends XactionScheduler(nastiParams, cfg) {
 
   import DRAMMasEnums._
 
@@ -64,4 +67,35 @@ class UnifiedFIFOXactionScheduler(nastiParams: NastiParameters, depth: Int, cfg:
   io.nextXaction                <> transactionQueue.io.deq
   io.nextXaction.valid          := deqGate.fire(io.nextXaction.ready)
   transactionQueue.io.deq.ready := deqGate.fire(transactionQueue.io.deq.valid)
+}
+
+/** Separate read and write transaction FIFOs (`depth` each): reads leave on io.nextXaction, writes on nextWrite. The
+  * write-data acceptance rule and the "no write leaves before its data arrived" gate are those of the unified FIFO.
+  */
+class SplitFIFOXactionScheduler(nastiParams: NastiParameters, depth: Int, cfg: BaseConfig)(implicit p: Parameters)
+    extends XactionScheduler(nastiParams, cfg) {
+  val nextWrite = IO(Decoupled(new XactionSchedulerEntry(nastiParams)))
+
+  val readQueue  = Module(new Queue(new XactionSchedulerEntry(nastiParams), depth))
+  val writeQueue = Module(new Queue(new XactionSchedulerEntry(nastiParams), depth))
+
+  readQueue.io.enq.valid        := io.req.ar.valid
+  io.req.ar.ready               := readQueue.io.enq.ready
+  readQueue.io.enq.bits.xaction := TransactionMetaData(nastiParams, io.req.ar.bits)
+  readQueue.io.enq.bits.addr    := io.req.ar.bits.addr
+
+  writeQueue.io.enq.valid        := io.req.aw.valid
+  io.req.aw.ready                := writeQueue.io.enq.ready
+  writeQueue.io.enq.bits.xaction := TransactionMetaData(nastiParams, io.req.aw.bits)
+  writeQueue.io.enq.bits.addr    := io.req.aw.bits.addr
+
+  io.req.w.ready := io.pendingWReq <= io.pendingAWReq
+  val completedWrites = SatUpDownCounter(cfg.maxWrites)
+  completedWrites.inc := io.req.w.fire && io.req.w.bits.last
+  completedWrites.dec := nextWrite.fire
+
+  io.nextXaction <> readQueue.io.deq
+  nextWrite.valid         := writeQueue.io.deq.valid && ~completedWrites.empty
+  nextWrite.bits          := writeQueue.io.deq.bits
+  writeQueue.io.deq.ready := nextWrite.ready && ~completedWrites.empty
 }

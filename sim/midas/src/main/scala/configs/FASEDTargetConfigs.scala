@@ -278,6 +278,139 @@ class HBM2FRFCFS16GBQuadChannelReads256
         new HBM2FRFCFS16GBQuadChannel
     )
 
+// Bridge-level AXI occupancy histogram edges: bin N counts cycles with (b[N-1], b[N]] outstanding, plus a final
+// catch-all bin above the last edge.
+class WithOccupancyHistogramBins(bins: Seq[Int])
+    extends Config((_, _, up) => { case BaseParamsKey => up(BaseParamsKey).copy(occupancyHistograms = bins) })
+
+// A target-cycle column in memory_stats (32-bit, wraps), so profile rows can be turned into rates.
+class WithFASEDTargetCycleCounter
+    extends Config((_, _, up) => { case BaseParamsKey => up(BaseParamsKey).copy(targetCycleCounter = true) })
+
+// Reads256 plus the paper instrumentation: 0|1|2|3-4|5-8|9-16|17-32|33-64|65-128|129-256 outstanding-request bins and
+// a target-cycle counter. The HBM model's per-channel command / row-state / policy / window-occupancy counters and the
+// schedPolicy register are always present.
+class HBM2FRFCFS16GBQuadChannelReads256Stats
+    extends Config(
+      new WithFASEDTargetCycleCounter ++
+        new WithOccupancyHistogramBins(Seq(0, 1, 2, 4, 8, 16, 32, 64, 128)) ++
+        new HBM2FRFCFS16GBQuadChannelReads256
+    )
+
+// One HBM2 channel (2 pseudo channels x 16 banks) per memory port, a 32-entry FR-FCFS window, 32 completion entries,
+// 128-entry transaction FIFO, 256 reads / writes in flight, plus the paper statistics. One HBM2-2000 channel moves
+// 32 B per ns, the same as one 256-bit DirDP port, so DRAM and port bandwidth are matched (with the cas64 runtime
+// timing scaling for 64 B lines); the completion backend (32 x 64 B per tCAS + 2) is no longer a limiter.
+class HBM2FRFCFS16GBSingleChW32Reads256Stats
+    extends Config(
+      new WithFASEDTargetCycleCounter ++
+        new WithOccupancyHistogramBins(Seq(0, 1, 2, 4, 8, 16, 32, 64, 128)) ++
+        new WithHBMBackendEntries(32) ++
+        new WithFuncModelLimits(256, 256) ++
+        new WithHBM2FRFCFS(32, 128) ++
+        new HBM2FRFCFS16GBDualPC
+    )
+
+// DRAM comparison point for the HBM2 single-channel image: one DDR3 channel (4 ranks x 8 banks) per memory port, the same
+// 32-entry FR-FCFS window, 128-entry transaction queue and 256 reads / writes in flight, plus the paper statistics.
+class FRFCFS8GBQuadRankW32Reads256Stats
+    extends Config(
+      new WithFASEDTargetCycleCounter ++
+        new WithOccupancyHistogramBins(Seq(0, 1, 2, 4, 8, 16, 32, 64, 128)) ++
+        new WithFuncModelLimits(256, 256) ++
+        new WithDDR3FRFCFS(32, 128) ++
+        new FRFCFS8GBQuadRank
+    )
+
+// HBM4 16-High (JESD270-4A Tables 4 and 5): 64 banks per pseudo channel
+// (4 stack IDs x 16 banks, 8 bank groups of 8) and a 1 KB page per pseudo
+// channel. The model takes the bank group from the low bank-index bits, so its
+// group g is the spec's group {SID, BA[3]} up to a renumbering of the banks.
+// Four channels, as HBM2FRFCFS16GBQuadChannel; timings are runtime registers.
+class HBM4FRFCFS16HiQuadChannel
+    extends Config(
+      new WithHBMBankOrganization(bankGroups = 8, banksPerGroup = 8) ++
+        new HBM2FRFCFS16GBQuadChannel
+    )
+
+// HBM2 8-High, 8 Gb per channel (JESD235D Tables 4 and 5): 32 banks per pseudo
+// channel (SID, BA[3:0]) in 8 bank groups of 4 (A-D: SID 0, E-H: SID 1) and a
+// 1 KB page per pseudo channel. The model's group g has SID g[2]; reads to the
+// other SID are spaced by the tCCDR register. Four channels, as
+// HBM2FRFCFS16GBQuadChannel; timings are runtime registers.
+class HBM2FRFCFS8HiQuadChannel
+    extends Config(
+      new WithHBMStackIDBits(1) ++
+        new WithHBMBankOrganization(bankGroups = 8, banksPerGroup = 4) ++
+        new HBM2FRFCFS16GBQuadChannel
+    )
+
+// ---- Controller experiments, 2026-11-30 (paper/DATA/hbm_controller_20261130) ----
+class WithHBMSchedTrace
+    extends Config((_, _, up) => { case MemModelKey =>
+      up(MemModelKey) match {
+        case hbm: HBMModelConfig => hbm.copy(requestTrace = true, schedTrace = true)
+      }
+    })
+class WithHBMWindow(n: Int)
+    extends Config((_, _, up) => { case MemModelKey =>
+      up(MemModelKey) match { case hbm: HBMModelConfig => hbm.copy(schedulerWindowSize = n) }
+    })
+class WithHBMSplitRW(readDepth: Int, writeDepth: Int)
+    extends Config((_, _, up) => { case MemModelKey =>
+      up(MemModelKey) match {
+        case hbm: HBMModelConfig =>
+          hbm.copy(schedulerWindowSize = readDepth + writeDepth, splitRW = Some(HBMSplitQueueParams(readDepth, writeDepth)))
+      }
+    })
+class WithDDR3Window(n: Int)
+    extends Config((_, _, up) => { case MemModelKey =>
+      up(MemModelKey) match { case d: FirstReadyFCFSConfig => d.copy(schedulerWindowSize = n) }
+    })
+class WithDDR3BackendEntries(n: Int)
+    extends Config((_, _, up) => { case MemModelKey =>
+      up(MemModelKey) match {
+        case d: FirstReadyFCFSConfig => d.copy(backendKey = DRAMBackendKey(n, n, d.backendKey.latencyBits))
+      }
+    })
+class HBM2FRFCFS16GBSingleChW64Reads256Stats
+    extends Config(new WithHBMWindow(64) ++ new HBM2FRFCFS16GBSingleChW32Reads256Stats)
+class HBM2FRFCFS16GBSingleChW128Reads256Stats
+    extends Config(new WithHBMWindow(128) ++ new HBM2FRFCFS16GBSingleChW32Reads256Stats)
+class HBM2FRFCFS16GBSingleChW256Reads256Stats
+    extends Config(new WithHBMWindow(256) ++ new HBM2FRFCFS16GBSingleChW32Reads256Stats)
+class HBM2FRFCFS16GBSingleChSplit128Reads256Stats
+    extends Config(new WithHBMSplitRW(128, 128) ++ new HBM2FRFCFS16GBSingleChW32Reads256Stats)
+class HBM2FRFCFS16GBSingleChSplit32Reads256Stats
+    extends Config(new WithHBMSplitRW(32, 32) ++ new HBM2FRFCFS16GBSingleChW32Reads256Stats)
+class FRFCFS8GBQuadRankW256Reads256Stats
+    extends Config(new WithDDR3Window(256) ++ new FRFCFS8GBQuadRankW32Reads256Stats)
+class FRFCFS8GBQuadRankW256B32Reads256Stats
+    extends Config(new WithDDR3BackendEntries(32) ++ new FRFCFS8GBQuadRankW256Reads256Stats)
+
+// ---- HBM3 (JESD238B.01), 2026-12-03 (paper/DATA/hbm3_20261203) ----
+// Same pseudo-channel FR-FCFS controller as HBM2 (window, split queues and statistics are shared), with the HBM3 protocol
+// differences of HBMOrganizationParams.hbm3: programmable tRTW (Note 18), tPPD, ACT -> REFpb >= tRRD, refresh set-end gap
+// and owed per-bank refreshes in round-robin mode, the 1.5-cycle ACT, and auto precharge held for write recovery / tRAS.
+// Timings are runtime registers in controller-clock units (HBMTimingTables.hbm3_6400 / hbm3_ck1000).
+class WithHBM3
+    extends Config((_, _, up) => { case HBMOrganizationKey => up(HBMOrganizationKey).copy(hbm3 = true) })
+// 8-High, 16 Gb/die: 32 banks per pseudo channel (SID, BA[3:0]), 4 banks per bank group (Table 4, Table 5 p.20-21).
+class WithHBM38High
+    extends Config(new WithHBM3 ++ new WithHBMStackIDBits(1) ++ new WithHBMBankOrganization(bankGroups = 8, banksPerGroup = 4))
+// One HBM3 8-High channel per memory port (the I3 structure: 32-entry window, 32 completions, 256 in flight, statistics)
+class HBM3FRFCFS8HiSingleChW32Reads256Stats extends Config(new WithHBM38High ++ new HBM2FRFCFS16GBSingleChW32Reads256Stats)
+class HBM3FRFCFS8HiSingleChW128Reads256Stats extends Config(new WithHBM38High ++ new HBM2FRFCFS16GBSingleChW128Reads256Stats)
+class HBM3FRFCFS8HiSingleChW256Reads256Stats extends Config(new WithHBM38High ++ new HBM2FRFCFS16GBSingleChW256Reads256Stats)
+class HBM3FRFCFS8HiSingleChSplit128Reads256Stats extends Config(new WithHBM38High ++ new HBM2FRFCFS16GBSingleChSplit128Reads256Stats)
+// 16 banks per pseudo channel, no SID (Table 4 16 Gb/die configuration)
+class HBM3FRFCFS16BankSingleChW32Reads256Stats extends Config(new WithHBM3 ++ new HBM2FRFCFS16GBSingleChW32Reads256Stats)
+class HBM3FRFCFS16BankSingleChW256Reads256Stats extends Config(new WithHBM3 ++ new HBM2FRFCFS16GBSingleChW256Reads256Stats)
+// The Quad platform family (four HBM3 channels per FASED instance), as HBM2FRFCFS16GBQuadChannel / ...Reads256Stats
+class HBM3FRFCFS8HiQuadChannel extends Config(new WithHBM38High ++ new HBM2FRFCFS16GBQuadChannel)
+class HBM3FRFCFS8HiQuadChannelReads256Stats extends Config(new WithHBM38High ++ new HBM2FRFCFS16GBQuadChannelReads256Stats)
+
+// ---- From Rakanic/firesim hbm-radiance (Nicolas Rakela Herrera, 38760dec0), kept for the Radiance HBM bitstreams ----
 // As HBM2FRFCFS16GBQuadChannel / ...QuadChannelReads256, with two HBM channels per model instead of four
 class HBM2FRFCFS16GBDualChannel
     extends Config(
@@ -314,26 +447,3 @@ class DDR3FRFCFS16GBQuadRankReads256
         new WithDefaultMemModel
     )
 class HBM2Sched16GBQuadChannelReads256  extends Config(new HBM2FRFCFS16GBQuadChannelReads256)
-
-// HBM4 16-High (JESD270-4A Tables 4 and 5): 64 banks per pseudo channel
-// (4 stack IDs x 16 banks, 8 bank groups of 8) and a 1 KB page per pseudo
-// channel. The model takes the bank group from the low bank-index bits, so its
-// group g is the spec's group {SID, BA[3]} up to a renumbering of the banks.
-// Four channels, as HBM2FRFCFS16GBQuadChannel; timings are runtime registers.
-class HBM4FRFCFS16HiQuadChannel
-    extends Config(
-      new WithHBMBankOrganization(bankGroups = 8, banksPerGroup = 8) ++
-        new HBM2FRFCFS16GBQuadChannel
-    )
-
-// HBM2 8-High, 8 Gb per channel (JESD235D Tables 4 and 5): 32 banks per pseudo
-// channel (SID, BA[3:0]) in 8 bank groups of 4 (A-D: SID 0, E-H: SID 1) and a
-// 1 KB page per pseudo channel. The model's group g has SID g[2]; reads to the
-// other SID are spaced by the tCCDR register. Four channels, as
-// HBM2FRFCFS16GBQuadChannel; timings are runtime registers.
-class HBM2FRFCFS8HiQuadChannel
-    extends Config(
-      new WithHBMStackIDBits(1) ++
-        new WithHBMBankOrganization(bankGroups = 8, banksPerGroup = 4) ++
-        new HBM2FRFCFS16GBQuadChannel
-    )

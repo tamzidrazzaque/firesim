@@ -162,6 +162,32 @@ class DefaultF1Config
         new midas.F1Config
     )
 
+class DefaultF2Config
+    extends Config(
+      new WithDefaultMemModel ++
+        new midas.F2Config
+    )
+
+// AXI4Fuzzer against the DirDP memory model (quad-channel HBM2, Reads256, paper statistics and the schedPolicy
+// register): metasim stress test of the scheduling policies and the counters before a bitstream build.
+class HBMQuadReads256StatsF2Config
+    extends Config(
+      new HBM2FRFCFS16GBQuadChannelReads256Stats ++
+        new midas.F2Config
+    )
+
+class HBMSingleChW32Reads256StatsF2Config
+    extends Config(
+      new HBM2FRFCFS16GBSingleChW32Reads256Stats ++
+        new midas.F2Config
+    )
+
+class DDR3QuadRankW32Reads256StatsF2Config
+    extends Config(
+      new FRFCFS8GBQuadRankW32Reads256Stats ++
+        new midas.F2Config
+    )
+
 class SmallQuadChannelHostConfig
     extends Config(new Config((site, _, _) => {
       case midas.core.HostMemNumChannels => 4
@@ -178,4 +204,23 @@ class ConstrainedIdHostConfig
       new ConstrainHostIds(2) ++
         new WithNHostIdBits(2) ++
         new DefaultF1Config
+    )
+
+// HBM3 (JESD238B.01, 2026-12-03): AXI4Fuzzer data-integrity metasims of the HBM3 models
+class HBM3SingleCh8HiW32Reads256StatsF2Config
+    extends Config(
+      new HBM3FRFCFS8HiSingleChW32Reads256Stats ++
+        new midas.F2Config
+    )
+
+class HBM3Quad8HiReads256StatsF2Config
+    extends Config(
+      new HBM3FRFCFS8HiQuadChannelReads256Stats ++
+        new midas.F2Config
+    )
+
+class HBM3SingleCh8HiSplit128Reads256StatsF2Config
+    extends Config(
+      new HBM3FRFCFS8HiSingleChSplit128Reads256Stats ++
+        new midas.F2Config
     )

@@ -126,6 +126,8 @@ case class HBMOrganizationParams(
   maxChannels:       Int = 1,
   lineBits:          Int = 8,
   sidBits:           Int = 0,
+  // JESD238B.01 (HBM3) protocol differences, see HBM3Timings and the hbm3 branches below. false = JESD235 (HBM2) behaviour.
+  hbm3:              Boolean = false,
 ) {
   require(isPow2(maxPseudoChannels) && maxPseudoChannels >= 2)
   require(isPow2(maxBankGroups))
@@ -174,33 +176,6 @@ object HBMRefreshPolicy {
   * PARE is a placeholder that currently aliases HBM2-2400: the real PARE
   * timing table should be dropped in here once it is provided.
   */
-/** Runtime-selectable command scheduling policies (register schedPolicy).
-  *
-  *   - frfcfs (0): First-Ready FCFS. The oldest row hit takes the column bus;
-  *     row commands go to the oldest entry that needs one. A row stays open
-  *     while any queued entry hits it.
-  *   - fcfs (1): column commands strictly in arrival order (only the oldest
-  *     entry may CAS). Younger entries may still precharge / activate other
-  *     banks ahead of time. schedulerWindowSize = 1 gives strict FCFS with
-  *     no lookahead at all.
-  *   - bankRR (2): pure bank round-robin. Only the oldest entry of each
-  *     (pseudo channel, bank) is eligible, with no row-hit preference: if it
-  *     misses, the bank is precharged even when younger entries hit. The
-  *     column and row buses each rotate over the eligible banks, starting
-  *     after the bank they last served.
-  *   - frfcfsCap (3): FR-FCFS, but once rowHitCap younger entries have taken
-  *     the column bus ahead of the oldest entry, only the oldest may CAS
-  *     (and it may close the row the younger hits need) until it issues.
-  */
-object HBMSchedPolicy {
-  val bits      = 2
-  val capBits   = 8
-  val frfcfs    = 0
-  val fcfs      = 1
-  val bankRR    = 2
-  val frfcfsCap = 3
-}
-
 object HBMTimingTables {
   val hbm2_2400: Map[String, BigInt] = Map(
     "tCAS"   -> 17, // nCL
@@ -280,12 +255,77 @@ object HBMTimingTables {
   // TODO(PARE): replace with the real PARE timing table when it is provided.
   val pare: Map[String, BigInt] = hbm2_2400
 
-  // _1 = table, _2 = long name shown in interactive selection
+  /** HBM4 at 8.0 Gbps/pin, tCK = 0.5 ns (JESD270-4A Table 107).
+    *
+    * Printed by the standard: tCCDS = 2, tCCDL = max(4, 2.5 ns/tCK) = 5,
+    * tRREFD = max(3 CK, 8 ns) = 16, tRFCSB = 280 ns = 560, tRFC = 450 ns = 900
+    * (32 Gb 8-high), tREFI = 3.9 us = 7800.
+    *
+    * Table 99 IDD example, explicitly not a minimum: tRAS = 33 ns = 66,
+    * tRP = 15 ns = 30, tRC = 48 ns = 96.
+    *
+    * Not printed (Table 108 minimum is "-"). Held at the HBM2-2000
+    * nanosecond value and converted at 0.5 ns: tCAS 14 ns = 28, tCWD 5 ns = 10,
+    * tRCDRD 14 ns = 28, tRCDWR 12 ns = 24, tRRDS/tRRDL 4 ns = 8, tFAW 15 ns = 30,
+    * tWTRS 6 ns = 12, tWTRL 8 ns = 16, tRTP 5 ns = 10, tWR 16 ns = 32.
+    * tBL and tCMD are the model's burst and command slots, not a new HBM4 bus.
+    */
+  val hbm4_8000: Map[String, BigInt] = Map(
+    "tCAS"   -> 28,
+    "tCWD"   -> 10,
+    "tBL"    -> 2,
+    "tCMD"   -> 1,
+    "tCCDS"  -> 2,
+    "tCCDL"  -> 5,
+    "tRRDS"  -> 8,
+    "tRRDL"  -> 8,
+    "tFAW"   -> 30,
+    "tWTRS"  -> 12,
+    "tWTRL"  -> 16,
+    "tRCDRD" -> 28,
+    "tRCDWR" -> 24,
+    "tRP"    -> 30,
+    "tRAS"   -> 66,
+    "tRC"    -> 96,
+    "tRTP"   -> 10,
+    "tWR"    -> 32,
+    "tREFI"  -> 7800,
+    "tRFC"   -> 900,
+    "tRFCSB" -> 560,
+    "tRREFD" -> 16,
+  ).map { case (k, v) => k -> BigInt(v) }
+
+  /** HBM3-6400 (JESD238B.01), values in nCK at tCK = 0.625 ns: one model cycle = one HBM3 CK.
+    * Printed by the standard: tCCDS 2, tCCDL Max(4, 2.5 ns/tCK) = 4, tRREFD MAX(3 tCK, 8 ns) = 13, tREFI 3.9 us = 6240,
+    * tRFCab 350 ns = 560 (16 Gb/die 8-High), tRFCpb 200 ns = 320 (Table 93, p.178-180). JEDEC prints no minimum for the
+    * core array timings (Table 93 '-' cells): those are the Ramulator2 HBM3_6400Mbps preset (labelled there as estimates),
+    * so that both simulators run the same device. tBL / tCMD are the model's burst and command slots.
+    * Generated from paper/DATA/hbm3_20261203/timing/hbm3_timing_sets.json (native6400_8h). tRTW and tPPD: HBM3Timings.
+    */
+  val hbm3_6400: Map[String, BigInt] = Map(
+    "tCAS" -> 20, "tCWD" -> 10, "tBL" -> 2, "tCMD" -> 1, "tCCDS" -> 2, "tCCDL" -> 4, "tRRDS" -> 4, "tRRDL" -> 5,
+    "tFAW" -> 24, "tWTRS" -> 7, "tWTRL" -> 10, "tRCDRD" -> 31, "tRCDWR" -> 15, "tRP" -> 26, "tRAS" -> 45, "tRC" -> 71,
+    "tRTP" -> 9, "tWR" -> 33, "tREFI" -> 6240, "tRFC" -> 560, "tRFCSB" -> 320, "tRREFD" -> 13,
+  ).map { case (k, v) => k -> BigInt(v) }
+
+  /** The same HBM3 device run with a 1 GHz CK (4.0 Gbps; fCK min is 50 MHz, Table 92 p.174): nCK parameters stay in nCK,
+    * ns parameters are ceil(ns) of the hbm3_6400 values (ck1000_8h in hbm3_timing_sets.json).
+    */
+  val hbm3_ck1000: Map[String, BigInt] = Map(
+    "tCAS" -> 13, "tCWD" -> 7, "tBL" -> 2, "tCMD" -> 1, "tCCDS" -> 2, "tCCDL" -> 4, "tRRDS" -> 3, "tRRDL" -> 4,
+    "tFAW" -> 15, "tWTRS" -> 5, "tWTRL" -> 7, "tRCDRD" -> 20, "tRCDWR" -> 10, "tRP" -> 17, "tRAS" -> 29, "tRC" -> 46,
+    "tRTP" -> 6, "tWR" -> 21, "tREFI" -> 3900, "tRFC" -> 350, "tRFCSB" -> 200, "tRREFD" -> 8,
+  ).map { case (k, v) => k -> BigInt(v) }
+
+  // _1 = table, _2 = long name shown in interactive selection (positional: append only)
   val grades = Seq(
     (hbm2_2400 -> "HBM2-2400 (JESD235, tCK = 833 ps)"),
     (hbm2_2000 -> "HBM2-2000 (JESD235, tCK = 1000 ps)"),
     (hbm2_1600 -> "HBM2-1600 (JESD235, tCK = 1250 ps)"),
     (pare      -> "PARE (PLACEHOLDER -- currently aliases HBM2-2400)"),
+    (hbm4_8000 -> "HBM4-8000 (JESD270-4A printed values; blank core timings filled from HBM2-2000 ns and Table 99)"),
+    (hbm3_6400 -> "HBM3-6400 (JESD238B.01; tCK = 625 ps; core timings = Ramulator2 HBM3_6400Mbps preset)"),
+    (hbm3_ck1000 -> "HBM3 at a 1 GHz CK (4.0 Gbps; ns timings of HBM3-6400 rounded up to 1 ns)"),
   )
 }
 
@@ -351,9 +391,56 @@ class HBMProgrammableTimings
   }
 }
 
+/** Registers that exist only with HBMOrganizationParams.hbm3 (JESD238B.01), in controller-clock units like every FASED timing.
+  * tRTW: READ to WRITE, same pseudo channel. JESD235 fixes it at RL + BL/4 + 2 - WL; JESD238B.01 Table 93 Note 18 (p.181) defines
+  * tRTW(min) = RU[(RL + BL/4 - WL + 0.5) tCK + tWDQS2DQ_O(max) - tWDQS2DQ_I(min)], a system turnaround that depends on the bin.
+  * tPPD: PRECHARGE to PRECHARGE (PREpb / PREab), same pseudo channel, 2 nCK (Table 93 p.178; p.55).
+  */
+class HBM3Timings extends Bundle with HasHBMTimingConstants with HasProgrammableRegisters with HasConsoleUtils {
+  val tRTW = UInt(hbmTimingBits.W)
+  val tPPD = UInt(hbmTimingBits.W)
+  val registers = Seq(
+    tRTW -> RuntimeSetting(17, "READ to WRITE turnaround, same PC (tRTW, JESD238B.01 Table 93 Note 18)", min = 1),
+    tPPD -> RuntimeSetting(2, "PRECHARGE to PRECHARGE, same PC (tPPD)", min = 1),
+  )
+}
+
 abstract class HBMBaseConfig extends BaseConfig with HasDRAMMASConstants {
   def hbmKey:     HBMOrganizationParams
   def backendKey: DRAMBackendKey
+}
+
+case class HBMSplitQueueParams(readDepth: Int, writeDepth: Int)
+
+/** Runtime knobs of the split read / write queues. Counts are per pseudo channel unless noted. */
+class HBMSplitRegs(val key: HBMSplitQueueParams) extends Bundle with HasProgrammableRegisters with HasConsoleUtils {
+  val readDepth   = UInt(log2Ceil(key.readDepth + 1).W)  // whole channel
+  val writeDepth  = UInt(log2Ceil(key.writeDepth + 1).W) // whole channel
+  val wrHigh      = UInt(log2Ceil(key.writeDepth + 1).W)
+  val wrLow       = UInt(log2Ceil(key.writeDepth + 1).W)
+  val batchMax    = UInt(16.W)
+  val batchMin    = UInt(16.W)
+  val timeout     = UInt(16.W)
+  val idleWait    = UInt(16.W)
+  val idleDrain   = Bool()
+  val channelScope = Bool()
+  val posted      = Bool()
+  val preOpen     = Bool()
+
+  val registers = Seq(
+    readDepth    -> RuntimeSetting(key.readDepth, "Read queue depth", min = 1),
+    writeDepth   -> RuntimeSetting(key.writeDepth, "Write queue depth", min = 1),
+    wrHigh       -> RuntimeSetting(key.writeDepth * 3 / 8, "Drain at this many writes", min = 1),
+    wrLow        -> RuntimeSetting(key.writeDepth / 8, "Stop draining at this many writes"),
+    batchMax     -> RuntimeSetting(0, "Maximum writes per drain while reads wait (0 = no limit)"),
+    batchMin     -> RuntimeSetting(1, "Minimum writes per drain while reads wait", min = 1),
+    timeout      -> RuntimeSetting(0, "Drain when writes have waited this long without a write CAS (0 = off)"),
+    idleWait     -> RuntimeSetting(0, "Cycles without reads before an idle drain"),
+    idleDrain    -> RuntimeSetting(1, "Drain when no reads are pending"),
+    channelScope -> RuntimeSetting(0, "1 = counts and mode per channel, 0 = per pseudo channel"),
+    posted       -> RuntimeSetting(0, "1 = acknowledge a write when it enters the write queue"),
+    preOpen      -> RuntimeSetting(0, "1 = the waiting direction may open banks the active one does not need"),
+  )
 }
 
 case class HBMModelConfig(
@@ -371,8 +458,14 @@ case class HBMModelConfig(
   // transaction accepted by the scheduler (metasim only; adds no state and
   // no backpressure). See HBMModel.requestTrace below for the format.
   requestTrace:          Boolean = false,
+  // Metasim only: per-CAS "HBMCAS" and periodic "HBMSTAT" lines (no state that affects scheduling).
+  schedTrace:            Boolean = false,
+  // Experiment (2026-11-30): separate read / write scheduling queues with per-PC write draining. None = the shared
+  // window. The two depths are the elaborated maxima; schedulerWindowSize must be their sum.
+  splitRW:               Option[HBMSplitQueueParams] = None,
   params:                BaseParams,
 ) extends HBMBaseConfig {
+  splitRW.foreach(s => require(schedulerWindowSize == s.readDepth + s.writeDepth))
   def elaborate()(implicit p: Parameters): HBMModel = Module(new HBMModel(this))
 }
 
@@ -451,10 +544,6 @@ class HBMMMRegIO(val cfg: HBMModelConfig) extends MMRegIO(cfg) with HasConsoleUt
   val refsbAgeScale = Input(Bool())
   // Bank index 1 = XOR-hashed with the folded row address, 0 = plain bit slice
   val bankXorHash = Input(Bool())
-  // Command scheduling policy, see HBMSchedPolicy
-  val schedPolicy = Input(UInt(HBMSchedPolicy.bits.W))
-  // frfcfsCap: younger entries that may CAS ahead of the oldest entry
-  val rowHitCap   = Input(UInt(HBMSchedPolicy.capBits.W))
   // Additional latency added to read data beats after they leave the devices
   val backendLatency = Input(UInt(cfg.backendKey.latencyBits.W))
 
@@ -463,11 +552,35 @@ class HBMMMRegIO(val cfg: HBMModelConfig) extends MMRegIO(cfg) with HasConsoleUt
   // 2 to 4 nCK). Only materialized when the organization has SID bits, so the
   // register set of every other configuration is unchanged.
   val tCCDR = if (cfg.hbmKey.sidBits > 0) Some(Input(UInt(16.W))) else None
+  // HBM3-only timing registers (JESD238B.01). Absent for HBM2, so its register set is unchanged.
+  val hbm3Timings = if (cfg.hbmKey.hbm3) Some(Input(new HBM3Timings)) else None
 
   val schedulerWindowSize   = Input(UInt(log2Ceil(cfg.schedulerWindowSize).W))
   val transactionQueueDepth = Input(UInt(log2Ceil(cfg.transactionQueueDepth).W))
 
+  // Command scheduling policy, see HBMSchedPolicy
+  val schedPolicy = Input(UInt(HBMSchedPolicy.bits.W))
+  // frfcfsCap: younger entries that may CAS ahead of the oldest entry
+  val rowHitCap   = Input(UInt(HBMSchedPolicy.capBits.W))
+
+  // Split read / write queue knobs (only materialized with cfg.splitRW)
+  val split = cfg.splitRW.map(k => Input(new HBMSplitRegs(k)))
+
+  // Read-only statistics (auto-profiled into memory_stats<N>.csv)
+  val chStats    = Output(Vec(cfg.hbmKey.maxChannels, new HBMChannelStats(cfg.schedulerWindowSize)))
+  val frontStats = Output(new HBMFrontEndStats(cfg.hbmKey.maxChannels))
+
   val registers = Seq(
+    schedPolicy           -> RuntimeSetting(
+      HBMSchedPolicy.frfcfs,
+      "Scheduling policy (0 = FR-FCFS, 1 = FCFS, 2 = bank round-robin, 3 = FR-FCFS-Cap, 4 = strict FCFS)",
+      max = Some(HBMSchedPolicy.strict),
+    ),
+    rowHitCap             -> RuntimeSetting(
+      4,
+      "FR-FCFS-Cap: row hits that may bypass the oldest request",
+      max = Some((1 << HBMSchedPolicy.capBits) - 1),
+    ),
     openPagePolicy        -> RuntimeSetting(1, "Open-Page Policy"),
     perBankRefresh        -> RuntimeSetting(0, "Per-bank refresh (1 = REFSB, 0 = all-bank REFab)"),
     backendLatency        -> RuntimeSetting(
@@ -503,20 +616,10 @@ class HBMMMRegIO(val cfg: HBMModelConfig) extends MMRegIO(cfg) with HasConsoleUt
     refsbLRU              -> RuntimeSetting(0, "REFSB to the least recently used candidate bank (1) or the lowest index (0)"),
     refsbAgeScale         -> RuntimeSetting(0, "Halve the REFSB idle age for each full set owed"),
     bankXorHash           -> RuntimeSetting(0, "XOR the folded row address into the bank index"),
-    schedPolicy           -> RuntimeSetting(
-      HBMSchedPolicy.frfcfs,
-      "Scheduling policy (0 = FR-FCFS, 1 = FCFS, 2 = bank round-robin, 3 = FR-FCFS-Cap)",
-      max = Some(HBMSchedPolicy.frfcfsCap),
-    ),
-    rowHitCap             -> RuntimeSetting(
-      4,
-      "FR-FCFS-Cap: row hits that may bypass the oldest request",
-      max = Some((1 << HBMSchedPolicy.capBits) - 1),
-    ),
   ) ++ tCCDR.map(_ -> RuntimeSetting(2, "RD-to-RD delay between stack IDs (tCCDR)", min = 1))
 
   def requestSettings(): Unit = {
-    Console.println("Configuring an HBM2 (JESD235) First-Ready FCFS model")
+    Console.println(if (cfg.hbmKey.hbm3) "Configuring an HBM3 (JESD238B.01) First-Ready FCFS model" else "Configuring an HBM2 (JESD235) First-Ready FCFS model")
     val gradeIdx = requestSeqSelection(
       "Select an HBM timing table:",
       HBMTimingTables.grades.map(_._2),
@@ -562,6 +665,29 @@ class HBMEntry(nastiParams: NastiParameters, cfg: HBMBaseConfig)(implicit p: Par
   def wantACT(): Bool = !isReady
 }
 
+/** Runtime-selectable command scheduling policies (register schedPolicy). The window is age ordered (entry 0 oldest).
+  *   - frfcfs (0): First-Ready FCFS. The oldest row hit takes the column bus; row commands go to the oldest entry that
+  *     needs one. A row stays open while any queued entry hits it.
+  *   - fcfs (1): column commands strictly in arrival order (only the oldest entry may CAS). Younger entries may still
+  *     precharge / activate other banks ahead of time; the oldest may close a row younger entries hit.
+  *   - bankRR (2): bank round-robin. Only the oldest entry of each (pseudo channel, bank) is eligible, with no row-hit
+  *     preference: if it misses, the bank is precharged even when younger entries hit. The column and row buses each
+  *     rotate over the eligible banks, starting after the bank they last served.
+  *   - frfcfsCap (3): FR-FCFS, but once rowHitCap younger entries have taken the column bus ahead of the oldest entry,
+  *     only the oldest may CAS (and it may close the row the younger hits need) until it issues.
+  *   - strict (4): strict FCFS, the row bus also serves only the oldest entry.
+  * 0-3 are Nicolas Rakela Herrera's policies (Rakanic/firesim hbm-radiance); 4 was 2/3 in the 2026-11 paper builds.
+  */
+object HBMSchedPolicy {
+  val bits      = 3
+  val capBits   = 8
+  val frfcfs    = 0
+  val fcfs      = 1
+  val bankRR    = 2
+  val frfcfsCap = 3
+  val strict    = 4
+}
+
 // ============================================================================
 // Bank state tracker
 // ============================================================================
@@ -578,6 +704,8 @@ class HBMBankStateTrackerO(val key: HBMOrganizationParams) extends Bundle {
   val canACT  = Output(Bool())
   val openRow = Output(UInt(key.rowBits.W))
   val state   = Output(Bool())
+  // HBM3: a READ issued now may carry auto precharge (write recovery ends within tRTP)
+  val canAutoPreRead = Output(Bool())
 
   def isRowHit(ref: HBMEntry): Bool = ref.rowAddr === openRow && state === bank_active
 }
@@ -585,6 +713,8 @@ class HBMBankStateTrackerO(val key: HBMOrganizationParams) extends Bundle {
 class HBMBankStateTrackerIO(val key: HBMOrganizationParams) extends Bundle {
   import DRAMMasEnums._
   val timings         = Input(new HBMProgrammableTimings)
+  // HBM3: this cycle's PRE sits on the falling CK edge (after an ACT's second frame)
+  val preLate         = Input(Bool())
   val selectedCmd     = Input(cmd_nop.cloneType)
   val autoPRE         = Input(Bool())
   val cmdRow          = Input(UInt(key.rowBits.W))
@@ -643,6 +773,12 @@ class HBMBankStateTracker(key: HBMOrganizationParams)
           state                     := bank_idle
           nextLegalACT.io.set.valid := true.B
           nextLegalACT.io.set.bits  := io.timings.tRTP + io.timings.tRP - 1.U
+          if (key.hbm3) {
+            // JESD238B.01 p.57 / Table 33: the auto precharge starts at the later of tRTP after the READ and the earliest legal
+            // PRECHARGE of the bank (tRAS(min) after ACT, write recovery after an earlier WRITE): WR -> RDA needs WL + BL/4 + tWR.
+            val autoPre = Mux(nextLegalPRE.io.current > io.timings.tRTP, nextLegalPRE.io.current, io.timings.tRTP)
+            nextLegalACT.io.set.bits := autoPre + io.timings.tRP - 1.U
+          }
         }.otherwise {
           nextLegalPRE.io.set.valid := true.B
           nextLegalPRE.io.set.bits  := io.timings.tRTP - 1.U
@@ -655,6 +791,12 @@ class HBMBankStateTracker(key: HBMOrganizationParams)
           nextLegalACT.io.set.valid := true.B
           nextLegalACT.io.set.bits  := io.timings.tCWD + io.timings.tBL + io.timings.tWR +
             io.timings.tRP - 1.U
+          if (key.hbm3) {
+            // The auto precharge is also held until tRAS(min) after the ACT (JESD238B.01 p.57)
+            val recov   = io.timings.tCWD + io.timings.tBL + io.timings.tWR
+            val autoPre = Mux(nextLegalPRE.io.current > recov, nextLegalPRE.io.current, recov)
+            nextLegalACT.io.set.bits := autoPre + io.timings.tRP - 1.U
+          }
         }.otherwise {
           nextLegalPRE.io.set.valid := true.B
           nextLegalPRE.io.set.bits  := io.timings.tCWD + io.timings.tBL + io.timings.tWR - 1.U
@@ -665,6 +807,7 @@ class HBMBankStateTracker(key: HBMOrganizationParams)
         state                     := bank_idle
         nextLegalACT.io.set.valid := true.B
         nextLegalACT.io.set.bits  := io.timings.tRP - 1.U
+        if (key.hbm3) { when(io.preLate) { nextLegalACT.io.set.bits := io.timings.tRP } }
       }
       is(cmd_refsb) {
         assert(io.out.canACT, "HBM Bank Timing Violation: Controller issued REFSB to a non-idle bank")
@@ -675,6 +818,16 @@ class HBMBankStateTracker(key: HBMOrganizationParams)
     }
   }
 
+  // HBM3: cycles until this bank's write recovery (WL + BL + tWR after the last WRITE) has elapsed
+  if (key.hbm3) {
+    val wrRecov = Module(new DownCounter(hbmTimingBits))
+    wrRecov.io.decr      := true.B
+    wrRecov.io.set.valid := io.cmdUsesThisBank && io.selectedCmd === cmd_casw
+    wrRecov.io.set.bits  := io.timings.tCWD + io.timings.tBL + io.timings.tWR - 1.U
+    io.out.canAutoPreRead := wrRecov.io.current <= io.timings.tRTP
+  } else {
+    io.out.canAutoPreRead := true.B
+  }
   io.out.canCASR := (state === bank_active) && nextLegalCASR.io.idle // Controller must check rowAddr
   io.out.canCASW := (state === bank_active) && nextLegalCASW.io.idle // Controller must check rowAddr
   io.out.canPRE  := (state === bank_active) && nextLegalPRE.io.idle
@@ -712,6 +865,8 @@ class HBMPseudoChannelStateTrackerO(val key: HBMOrganizationParams) extends Bund
   val refsbBank = Output(UInt(key.bankBits.W))
   // The wanted REFSB is not overdue and may wait behind demand ACT / PRE
   val refYields = Output(Bool())
+  // HBM3: an owed, non-yielding REFpb waits only for ACT spacing; the scheduler holds new ACTs in this PC
+  val refsbHoldACT = if (key.hbm3) Some(Output(Bool())) else None
   val state     = Output(rank_active.cloneType)
   val bgCanCASR = Vec(key.maxBankGroups, Output(Bool()))
   val bgCanCASW = Vec(key.maxBankGroups, Output(Bool()))
@@ -726,6 +881,7 @@ class HBMPseudoChannelStateTrackerIO(val key: HBMOrganizationParams)
   import DRAMMasEnums._
   val timings          = Input(new HBMProgrammableTimings)
   val tCCDR            = if (key.sidBits > 0) Some(Input(UInt(hbmTimingBits.W))) else None
+  val hbm3Timings      = if (key.hbm3) Some(Input(new HBM3Timings)) else None
   val perBankRefresh   = Input(Bool())
   val refsbIdleFirst   = Input(Bool())
   val refsbMaxPostponed = Input(UInt(HBMRefreshPolicy.maxPostponedBits(key).W))
@@ -747,6 +903,7 @@ class HBMPseudoChannelStateTrackerIO(val key: HBMOrganizationParams)
   val colBankGroupOH   = Input(UInt(key.maxBankGroups.W))
   val cmdRow           = Input(UInt(key.rowBits.W))
   val autoPRE          = Input(Bool())
+  val preLate          = Input(Bool())
   val pc               = new HBMPseudoChannelStateTrackerO(key)
   // Truncated view of the model's 64-bit cycle counter, used only for
   // modular tFAW bookkeeping (tCycle + tFAW === tCycle', valid because
@@ -778,6 +935,8 @@ class HBMPseudoChannelStateTracker(key: HBMOrganizationParams)
   val refCounter = RegInit(0.U(hbmTimingBits.W))
   val state      = RegInit(rank_active)
   val wantREF    = RegInit(false.B)
+  // HBM3, round-robin REFSB: count owed per-bank refreshes instead of a 1-bit request (none may be lost)
+  val rrOwed     = if (key.hbm3) Some(RegInit(0.U((HBMRefreshPolicy.maxPostponedBits(key) + 1).W))) else None
   val refsbBank  = RegInit(0.U(key.bankBits.W))
 
   (Seq(nextLegalPRE, nextLegalACT, nextLegalCASR, nextLegalCASW, nextLegalREFSB) ++
@@ -806,6 +965,8 @@ class HBMPseudoChannelStateTracker(key: HBMOrganizationParams)
     // RD-to-WR turnaround, PC scope (JESD235): nCL + nBL + 2 - nCWL
     nextLegalCASW.io.set.valid := true.B
     nextLegalCASW.io.set.bits  := t.tCAS + t.tBL + 2.U - t.tCWD - 1.U
+    // HBM3: tRTW is a programmed system turnaround (JESD238B.01 Table 93 Note 18)
+    io.hbm3Timings.foreach { h => nextLegalCASW.io.set.bits := h.tRTW - 1.U }
     bgNextLegalCASR.zip(io.colBankGroupOH.asBools).foreach { case (bg, sel) =>
       when(sel) {
         bg.io.set.valid := true.B
@@ -863,9 +1024,12 @@ class HBMPseudoChannelStateTracker(key: HBMOrganizationParams)
         // Different bank group: tRRDS; same bank group: tRRDL
         nextLegalACT.io.set.valid := true.B
         nextLegalACT.io.set.bits  := t.tRRDS - 1.U
-        // ACT-to-REFSB spacing (tRREFD)
-        nextLegalREFSB.io.set.valid := true.B
-        nextLegalREFSB.io.set.bits  := t.tRREFD - 1.U
+        // ACT-to-REFSB spacing (tRREFD). HBM3: ACT -> REFpb to another bank is tRRDS / tRRDL (JESD238B.01 p.62), checked in
+        // canREFSB through nextLegalACT and bgNextLegalACT
+        if (!key.hbm3) {
+          nextLegalREFSB.io.set.valid := true.B
+          nextLegalREFSB.io.set.bits  := t.tRREFD - 1.U
+        }
         bgNextLegalACT.zip(io.rowBankGroupOH.asBools).foreach { case (bg, sel) =>
           when(sel) {
             bg.io.set.valid := true.B
@@ -875,6 +1039,11 @@ class HBMPseudoChannelStateTracker(key: HBMOrganizationParams)
       }
       is(cmd_pre) {
         assert(io.pc.canPRE, "HBM PC Timing Violation: Controller issued PRE command illegally")
+        // HBM3: PRECHARGE to PRECHARGE in the same pseudo channel >= tPPD (JESD238B.01 Table 93 p.178)
+        io.hbm3Timings.foreach { h =>
+          nextLegalPRE.io.set.valid := true.B
+          nextLegalPRE.io.set.bits  := Mux(io.preLate, h.tPPD, h.tPPD - 1.U)
+        }
       }
       is(cmd_ref) {
         assert(io.pc.canREF, "HBM PC Timing Violation: Controller issued REF command illegally")
@@ -907,6 +1076,10 @@ class HBMPseudoChannelStateTracker(key: HBMOrganizationParams)
   }.otherwise {
     refCounter := refCounter + 1.U
   }
+  rrOwed.foreach { owed =>
+    val issued = io.rowCmdUsesThisPC && io.rowCmd === cmd_refsb
+    owed := owed + (refDue && io.perBankRefresh && !owed.andR).asUInt - issued.asUInt
+  }
 
   when(state === rank_refresh && nextLegalACT.io.current === 1.U) {
     state := rank_active
@@ -927,6 +1100,7 @@ class HBMPseudoChannelStateTracker(key: HBMOrganizationParams)
     bank.cmdUsesThisBank := colHit || rowHit
     bank.cmdRow          := io.cmdRow
     bank.autoPRE         := io.autoPRE
+    bank.preLate         := io.preLate
   }
 
   // Idle-bank-first REFSB. Owed refreshes accrue at the round-robin rate;
@@ -1035,13 +1209,30 @@ class HBMPseudoChannelStateTracker(key: HBMOrganizationParams)
 
   io.pc.canREF    := bankTrackers.map { _.out.canACT }.reduce { _ && _ }
   io.pc.canREFSB  := nextLegalREFSB.io.idle && refsbBankCanACT && tFAWcheck.io.enq.ready
+  if (key.hbm3) {
+    // ACT -> REFpb to a different bank >= tRRDS / tRRDL (same bank group), JESD238B.01 p.62 and Table 35 p.65; the PC and
+    // bank-group ACT counters hold exactly those spacings (they also hold REFpb->REFpb / REFpb->ACT = tRREFD and REFab tRFC).
+    val refsbGroupCanACT = Mux1H(UIntToOH(selRefsbBank(key.bankGroupBits - 1, 0)), bgNextLegalACT.map(_.io.idle))
+    val actIdleLastCycle   = RegNext(nextLegalACT.io.idle, true.B)
+    val groupIdleLastCycle = RegNext(refsbGroupCanACT, true.B)
+    io.pc.canREFSB := nextLegalREFSB.io.idle && refsbBankCanACT && tFAWcheck.io.enq.ready && nextLegalACT.io.idle && refsbGroupCanACT &&
+      actIdleLastCycle && groupIdleLastCycle
+    // Round-robin sets: no REFpb within tRFCpb after the last REFpb of a set (p.63, Table 35 Note 3). idle-first already does this.
+    when(!idleFirst && refsbIssued && refsbBank === (key.maxBanks - 1).U) {
+      nextLegalREFSB.io.set.valid := true.B
+      nextLegalREFSB.io.set.bits  := t.tRFCSB - 1.U
+    }
+  }
   io.pc.refsbBank := selRefsbBank
   io.pc.refYields := idleFirst && io.refsbYield && !urgent && !(forcing && !forcedAged)
+  io.pc.refsbHoldACT.foreach { h =>
+    h := io.perBankRefresh && io.pc.wantREF && !io.pc.refYields && nextLegalREFSB.io.idle && refsbBankCanACT && !io.pc.canREFSB
+  }
   io.pc.canCASR   := nextLegalCASR.io.idle
   io.pc.canCASW   := nextLegalCASW.io.idle
   io.pc.canPRE    := nextLegalPRE.io.idle
   io.pc.canACT    := nextLegalACT.io.idle && tFAWcheck.io.enq.ready
-  io.pc.wantREF   := Mux(idleFirst, flexWant, wantREF)
+  io.pc.wantREF   := Mux(idleFirst, flexWant, rrOwed.map(o => Mux(io.perBankRefresh, o =/= 0.U, wantREF)).getOrElse(wantREF))
   io.pc.state     := state
 
   io.pc.bgCanCASR.zip(bgNextLegalCASR).foreach { case (out, ctr) => out := ctr.io.idle }
@@ -1097,6 +1288,45 @@ object FasedEdgeBase {
 // Radiance 4-path integration does not use that frontend: each L2/MC port
 // gets its own 1-channel FASED instance so the paths are not serialized.
 
+// Per-channel read-only counters, exported as RO MMIO registers (one memory_stats CSV column each).
+// All are cumulative 32-bit target-cycle / event counts; take deltas between profile rows.
+class HBMChannelStats(val windowSize: Int) extends Bundle {
+  // Commands
+  val nRD         = UInt(32.W)
+  val nWR         = UInt(32.W)
+  val nCASAP      = UInt(32.W) // CAS with auto-precharge (closed page)
+  val nACT        = UInt(32.W)
+  val nPREdemand  = UInt(32.W) // PRE for a conflicting demand reference
+  val nPRErefresh = UInt(32.W) // PRE that prepares a REF / REFSB
+  val nREF        = UInt(32.W)
+  val nREFSB      = UInt(32.W)
+  // Row-buffer state of the target bank when a reference enters the window
+  val arrHit      = UInt(32.W)
+  val arrEmpty    = UInt(32.W)
+  val arrConflict = UInt(32.W)
+  // Policy divergence
+  val casReordered        = UInt(32.W) // CAS issued to an entry that is not the oldest (FR-FCFS bypass)
+  val hitBehindMissCycles = UInt(32.W) // oldest entry is a row miss while a younger entry is a row hit
+  val bypassableCycles    = UInt(32.W) // oldest entry has no legal CAS while a younger entry has one
+  // Scheduler-window occupancy, cycles at 0..windowSize valid entries
+  val winOcc = Vec(windowSize + 1, UInt(32.W))
+}
+
+// Per-bridge front-end counters
+class HBMFrontEndStats(val nChannels: Int) extends Bundle {
+  val holBlockedCycles = UInt(32.W)                // head of the shared FIFO waits on a full channel window
+  val dispatched       = Vec(nChannels, UInt(32.W)) // references sent to each internal channel
+}
+
+object HBMStatCounter {
+  // Event is registered once so the counters stay off the scheduler's critical path.
+  def apply(event: Bool): UInt = {
+    val r = RegInit(0.U(32.W))
+    when(RegNext(event, false.B)) { r := r + 1.U }
+    r
+  }
+}
+
 class HBMChannelSchedulerIO(val cfg: HBMModelConfig)(implicit val p: Parameters) extends Bundle {
   // Decoded reference dispatched by the shared front-end; only asserted
   // valid when this channel is the reference's decode target.
@@ -1105,6 +1335,7 @@ class HBMChannelSchedulerIO(val cfg: HBMModelConfig)(implicit val p: Parameters)
   // file programs all channels identically, like ranks in the DDR3 model).
   val timings             = Input(new HBMProgrammableTimings)
   val tCCDR               = if (cfg.hbmKey.sidBits > 0) Some(Input(UInt(16.W))) else None
+  val hbm3Timings         = if (cfg.hbmKey.hbm3) Some(Input(new HBM3Timings)) else None
   val openPagePolicy      = Input(Bool())
   val perBankRefresh      = Input(Bool())
   val refsbIdleFirst      = Input(Bool())
@@ -1114,11 +1345,14 @@ class HBMChannelSchedulerIO(val cfg: HBMModelConfig)(implicit val p: Parameters)
   val refsbLRU            = Input(Bool())
   val refsbAgeScale       = Input(Bool())
   val schedulerWindowSize = Input(UInt(log2Ceil(cfg.schedulerWindowSize).W))
-  val schedPolicy         = Input(UInt(HBMSchedPolicy.bits.W))
-  val rowHitCap           = Input(UInt(HBMSchedPolicy.capBits.W))
   val pcsInUse            = Input(UInt(cfg.hbmKey.maxPseudoChannels.W))
   val backendLatency      = Input(UInt(cfg.backendKey.latencyBits.W))
   val tCycle              = Input(UInt(64.W))
+  val schedPolicy         = Input(UInt(HBMSchedPolicy.bits.W))
+  val rowHitCap           = Input(UInt(HBMSchedPolicy.capBits.W))
+  val stats               = Output(new HBMChannelStats(cfg.schedulerWindowSize))
+  val newWriteReference   = cfg.splitRW.map(_ => Flipped(Decoupled(new HBMEntry(p(NastiKey), cfg))))
+  val split               = cfg.splitRW.map(k => Input(new HBMSplitRegs(k)))
   // Completed transactions, to be merged onto the AXI4 response channels
   val completedRead       = Decoupled(new ReadResponseMetaData(p(NastiKey)))
   val completedWrite      = Decoupled(new WriteResponseMetaData(p(NastiKey)))
@@ -1154,22 +1388,39 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
   // isReady / mayPRE depend on this channel's scheduler state at acceptance
   // time, so they are recomputed here (below) rather than taken from the
   // dispatched entry.
-  val newReference = Wire(Decoupled(new HBMEntry(p(NastiKey), cfg)))
-  newReference.valid    := io.newReference.valid
-  newReference.bits     := io.newReference.bits
-  io.newReference.ready := newReference.ready
+  def localRef(in: DecoupledIO[HBMEntry]) = {
+    val r = Wire(Decoupled(new HBMEntry(p(NastiKey), cfg)))
+    r.valid  := in.valid
+    r.bits   := in.bits
+    in.ready := r.ready
+    r
+  }
+  val newReference      = localRef(io.newReference)
+  val newWriteReference = io.newWriteReference.map(localRef)
+  val arrivals          = newReference +: newWriteReference.toSeq
 
-  val rowHitsInPC = VecInit(pcStateTrackers.map { tracker =>
-    VecInit(tracker.io.pc.banks.map { _.isRowHit(newReference.bits) }).asUInt
+  def rowHitsInPCFor(ref: HBMEntry) = VecInit(pcStateTrackers.map { tracker =>
+    VecInit(tracker.io.pc.banks.map { _.isRowHit(ref) }).asUInt
   })
 
-  val refBuffer  = CollapsingBuffer(
-    enq               = newReference,
-    depth             = cfg.schedulerWindowSize,
-    programmableDepth = Some(io.schedulerWindowSize),
-  )
-  val refList    = refBuffer.io.entries
-  val refUpdates = refBuffer.io.updates
+  val buffers = cfg.splitRW match {
+    case None    =>
+      Seq(
+        CollapsingBuffer(
+          enq               = newReference,
+          depth             = cfg.schedulerWindowSize,
+          programmableDepth = Some(io.schedulerWindowSize),
+        )
+      )
+    case Some(k) =>
+      Seq(
+        CollapsingBuffer(newReference, k.readDepth, Some(io.split.get.readDepth)),
+        CollapsingBuffer(newWriteReference.get, k.writeDepth, Some(io.split.get.writeDepth)),
+      )
+  }
+  // With split queues: reads first, then writes, each oldest first.
+  val refList    = buffers.flatMap(_.io.entries)
+  val refUpdates = buffers.flatMap(_.io.updates)
 
   val columnArbiter = Module(new Arbiter(refList.head.bits.cloneType, refList.size))
 
@@ -1208,61 +1459,65 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
   val canLegallyPRE  = checkLegality(_.canPRE, o => VecInit(Seq.fill(hbmKey.maxBankGroups)(true.B)), _.canPRE) _
 
   // ------------------------------------------------------------------
-  // Scheduling policy (runtime-selectable, see HBMSchedPolicy). The window
-  // is age ordered: entry 0 is the oldest.
+  // Column bus: issue a legal CAS whenever the arbiter offers one
   // ------------------------------------------------------------------
+  // Scheduling policy (see HBMSchedPolicy). Lower window index = older entry, so the oldest valid entry is the first
+  // valid one. With schedPolicy = 0 every term below reduces to the FR-FCFS expression.
+  val olderValid   = refList.map(_.valid).scanLeft(false.B)(_ || _).init
+  val isOldest     = refList.zip(olderValid).map { case (e, o) => e.valid && !o }
+  val headIdx      = PriorityEncoder(refList.map(_.valid))
   val policyFCFS   = io.schedPolicy === HBMSchedPolicy.fcfs.U
   val policyBankRR = io.schedPolicy === HBMSchedPolicy.bankRR.U
   val policyCap    = io.schedPolicy === HBMSchedPolicy.frfcfsCap.U
+  // strict FCFS: the row bus also serves only the oldest entry
+  val inOrderRow   = io.schedPolicy === HBMSchedPolicy.strict.U
+  // frfcfsCap: younger CASes since the oldest entry last issued
+  val bypassCount  = RegInit(0.U(HBMSchedPolicy.capBits.W))
+  // Only the oldest entry may CAS (and it may PRE a row younger entries hit, else a younger hit that may not CAS would
+  // block the oldest miss forever)
+  val headOnly     = policyFCFS || inOrderRow || (policyCap && bypassCount >= io.rowHitCap)
 
-  // Banks flattened across pseudo channels: (pc, bank) -> one index
-  val nFlatBanks = hbmKey.maxPseudoChannels * hbmKey.maxBanks
+  // bankRR: banks flattened across pseudo channels, (pc, bank) -> one index
+  val nFlatBanks   = hbmKey.maxPseudoChannels * hbmKey.maxBanks
   def flatBank(e: HBMEntry): UInt = Cat(e.pcAddr, e.bankAddr)
-  val flatBanks  = refList.map(e => flatBank(e.bits))
-
-  val headOH       = PriorityEncoderOH(refList.map(_.valid))
-  val headIdx      = PriorityEncoder(refList.map(_.valid))
   val oldestInBank = refList.zipWithIndex.map { case (e, i) =>
     e.valid && !refList
       .take(i)
       .map(o => o.valid && o.bits.pcAddr === e.bits.pcAddr && o.bits.bankAddr === e.bits.bankAddr)
       .foldLeft(false.B)(_ || _)
   }
-
-  // frfcfsCap: younger CASes since the oldest entry last issued
-  val bypassCount = RegInit(0.U(HBMSchedPolicy.capBits.W))
-  val headOnly    = policyFCFS || (policyCap && bypassCount >= io.rowHitCap)
-
-  // Round-robin pick among requesting entries that sit in distinct banks:
-  // the first requesting bank at or after ptr, wrapping around.
-  def rotatingSelect(req: Seq[Bool], ptr: UInt): Seq[Bool] = {
-    val bankReq   = req.zip(flatBanks).map { case (r, b) => Mux(r, UIntToOH(b, nFlatBanks), 0.U) }.reduce(_ | _)
+  // Round-robin pick among requesting entries that sit in distinct banks: the first requesting bank at or after ptr,
+  // wrapping around
+  def rotatingSelect(req: Seq[Bool], banks: Seq[UInt], ptr: UInt): Seq[Bool] = {
+    val bankReq   = req.zip(banks).map { case (r, b) => Mux(r, UIntToOH(b, nFlatBanks), 0.U) }.reduce(_ | _)
     val atOrAfter = VecInit((0 until nFlatBanks).map(b => b.U >= ptr)).asUInt
     val upper     = bankReq & atOrAfter
     val winner    = Mux(upper.orR, PriorityEncoder(upper), PriorityEncoder(bankReq))
-    req.zip(flatBanks).map { case (r, b) => r && b === winner }
+    req.zip(banks).map { case (r, b) => r && b === winner }
   }
   val colPtr = RegInit(0.U(log2Ceil(nFlatBanks).W))
   val rowPtr = RegInit(0.U(log2Ceil(nFlatBanks).W))
 
-  // ------------------------------------------------------------------
-  // Column bus: issue a legal CAS whenever the arbiter offers one
-  // ------------------------------------------------------------------
-  val colReady = refList.map { entry =>
+  // Split queues: one drain mode per PC (true = only writes may CAS).
+  // Driven below, once the column command is known.
+  val drainMode = cfg.splitRW.map(_ => RegInit(VecInit(Seq.fill(hbmKey.maxPseudoChannels)(false.B))))
+  val isDrain   = drainMode.map(_.asUInt)
+  def inActiveDirection(entry: HBMEntry): Bool =
+    isDrain.map(d => (entry.pcAddrOH & d).orR === entry.xaction.isWrite).getOrElse(true.B)
+
+  val casLegal     = refList.map { entry =>
     val canCASR = canLegallyCASR(entry.bits) && backend.io.newRead.ready
-    val canCASW = canLegallyCASW(entry.bits) && backend.io.newWrite.ready
+    val canCASW = canLegallyCASW(entry.bits) && io.split.map(_.posted || backend.io.newWrite.ready).getOrElse(backend.io.newWrite.ready)
     entry.valid && entry.bits.isReady &&
     Mux(entry.bits.xaction.isWrite, canCASW, canCASR) &&
     !pendingRefreshBlocks(entry.bits)
   }
-  val colRRPick = rotatingSelect(colReady.zip(oldestInBank).map { case (r, o) => r && o }, colPtr)
-  val colAllowed = refList.indices.map { i =>
-    Mux(policyBankRR, colRRPick(i), !headOnly || headOH(i))
-  }
+  val casCandidate = refList.zip(casLegal).map { case (entry, legal) => legal && inActiveDirection(entry.bits) }
 
+  val colRRPick = rotatingSelect(casCandidate.zip(oldestInBank).map { case (c, o) => c && o }, refList.map(e => flatBank(e.bits)), colPtr)
   columnArbiter.io.in <> refList.zipWithIndex.map({ case (entry, i) =>
     val candidate = V2D(entry)
-    candidate.valid := colReady(i) && colAllowed(i)
+    candidate.valid := casCandidate(i) && Mux(policyBankRR, colRRPick(i), !headOnly || isOldest(i))
     candidate
   })
 
@@ -1275,7 +1530,6 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
   columnArbiter.io.out.ready := true.B
 
   val memReqDone = (selectedColCmd === cmd_casr || selectedColCmd === cmd_casw)
-
   when(memReqDone) {
     colPtr := Cat(colPC, colBank) + 1.U
     when(columnArbiter.io.chosen === headIdx) {
@@ -1295,38 +1549,65 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
   // ------------------------------------------------------------------
   val rowBusBusy = RegNext(selectedRowCmd === cmd_act, false.B)
 
-  // Under fcfs / frfcfsCap (when capped) the oldest entry, and under bankRR
-  // the oldest entry of each bank, may precharge a row that younger entries
-  // still hit: those younger hits cannot issue ahead of it.
-  val forcePRE = refList.indices.map { i =>
-    Mux(policyBankRR, oldestInBank(i), headOnly && headOH(i))
+  // Split queues: which (PC, bank)s have a ready entry of the PC's active direction, a ready entry of any direction,
+  // and a pending entry of the active direction.
+  def banksWhere(sel: (Valid[HBMEntry]) => Bool): Seq[UInt] = Seq.tabulate(hbmKey.maxPseudoChannels) { pc =>
+    refList.map(r => Mux(r.valid && r.bits.pcAddrOH(pc) && sel(r), r.bits.bankAddrOH, 0.U)).reduce(_ | _)
   }
-  val rowAllowed = refList.indices.map { i => !policyBankRR || oldestInBank(i) }
+  def bankIn(banks: Seq[UInt], e: HBMEntry): Bool = (Mux1H(e.pcAddrOH, banks) & e.bankAddrOH).orR
+  lazy val activeReadyBanks   = banksWhere(r => r.bits.isReady && inActiveDirection(r.bits))
+  lazy val anyReadyBanks      = banksWhere(r => r.bits.isReady)
+  lazy val activePendingBanks = banksWhere(r => inActiveDirection(r.bits))
 
-  val entryWantsPRE = refList.zipWithIndex.map { case (ref, i) =>
+  // (wants PRE, wants ACT, entry) in row-bus priority order. Shared window: oldest first. Split queues: the active
+  // direction first; the other direction may only touch banks the active direction does not need (preOpen).
+  // Under fcfs / frfcfsCap (when capped) / strict the oldest entry, and under bankRR the oldest entry of each bank, may
+  // precharge a row that younger entries still hit: those younger hits cannot issue ahead of it.
+  val forcePRE   = refList.indices.map(i => Mux(policyBankRR, oldestInBank(i), headOnly && isOldest(i)))
+  val rowAllowed = refList.indices.map(i => !policyBankRR || oldestInBank(i))
+  val sharedPRE = refList.zipWithIndex.map { case (ref, i) =>
     ref.valid && !ref.bits.isReady && (ref.bits.mayPRE || forcePRE(i)) && rowAllowed(i) &&
-    canLegallyPRE(ref.bits) && !conflictsWithCol(ref.bits.pcAddr, ref.bits.bankAddr)
+    (!inOrderRow || isOldest(i)) && canLegallyPRE(ref.bits) &&
+    !conflictsWithCol(ref.bits.pcAddr, ref.bits.bankAddr)
   }
-  val entryWantsACT = refList.zipWithIndex.map { case (ref, i) =>
-    ref.valid && ref.bits.wantACT() && rowAllowed(i) && canLegallyACT(ref.bits) &&
-    !pendingRefreshBlocks(ref.bits)
+  val sharedACT = refList.zipWithIndex.map { case (ref, i) =>
+    val act = ref.valid && ref.bits.wantACT() && rowAllowed(i) && (!inOrderRow || isOldest(i)) && canLegallyACT(ref.bits) &&
+      !pendingRefreshBlocks(ref.bits)
+    if (hbmKey.hbm3) act && !(ref.bits.pcAddrOH & VecInit(pcStateTrackers.map(_.io.pc.refsbHoldACT.get)).asUInt).orR
+    else act
+  }
+  val (rowList, entryWantsPRE, entryWantsACT) = io.split match {
+    case None     => (refList, sharedPRE, sharedACT)
+    case Some(sp) =>
+      def wantPRE(ref: Valid[HBMEntry]): Bool =
+        ref.valid && !ref.bits.isReady && canLegallyPRE(ref.bits) && !conflictsWithCol(ref.bits.pcAddr, ref.bits.bankAddr)
+      val actPRE = refList.map(r => wantPRE(r) && inActiveDirection(r.bits) && !bankIn(activeReadyBanks, r.bits))
+      val actACT = refList.zip(sharedACT).map { case (r, a) => a && inActiveDirection(r.bits) }
+      val othPRE = refList.map(r =>
+        wantPRE(r) && sp.preOpen && !inActiveDirection(r.bits) && !bankIn(anyReadyBanks, r.bits) &&
+          !bankIn(activePendingBanks, r.bits)
+      )
+      val othACT = refList.zip(sharedACT).map { case (r, a) =>
+        a && sp.preOpen && !inActiveDirection(r.bits) && !bankIn(activePendingBanks, r.bits)
+      }
+      (refList ++ refList, actPRE ++ othPRE, actACT ++ othACT)
   }
 
   // bankRR: one row command per turn, rotating over the eligible banks
-  val rowRRPick = rotatingSelect(entryWantsACT.zip(entryWantsPRE).map { case (a, p) => a || p }, rowPtr)
+  val rowRRPick  = rotatingSelect(entryWantsACT.zip(entryWantsPRE).map { case (a, p) => a || p }, rowList.map(e => flatBank(e.bits)), rowPtr)
   val rrWantsAct = rowRRPick.zip(entryWantsACT).map { case (s, a) => s && a }.reduce(_ || _)
   val rrWantsPre = rowRRPick.zip(entryWantsPRE).map { case (s, p) => s && p }.reduce(_ || _)
-  val rrBank     = Mux1H(rowRRPick, refList.map(_.bits.bankAddr))
-  val rrPC       = Mux1H(rowRRPick, refList.map(_.bits.pcAddr))
-  val rrRow      = Mux1H(rowRRPick, refList.map(_.bits.rowAddr))
+  val rrBank     = Mux1H(rowRRPick, rowList.map(_.bits.bankAddr))
+  val rrPC       = Mux1H(rowRRPick, rowList.map(_.bits.pcAddr))
+  val rrRow      = Mux1H(rowRRPick, rowList.map(_.bits.rowAddr))
 
-  val preBank    = Mux(policyBankRR, rrBank, PriorityMux(entryWantsPRE, refList.map(_.bits.bankAddr)))
-  val prePC      = Mux(policyBankRR, rrPC, PriorityMux(entryWantsPRE, refList.map(_.bits.pcAddr)))
+  val preBank    = Mux(policyBankRR, rrBank, PriorityMux(entryWantsPRE, rowList.map(_.bits.bankAddr)))
+  val prePC      = Mux(policyBankRR, rrPC, PriorityMux(entryWantsPRE, rowList.map(_.bits.pcAddr)))
   val suggestPre = Mux(policyBankRR, rrWantsPre, entryWantsPRE.reduce { _ || _ })
 
-  val actPC   = Mux(policyBankRR, rrPC, PriorityMux(entryWantsACT, refList.map(_.bits.pcAddr)))
-  val actBank = Mux(policyBankRR, rrBank, PriorityMux(entryWantsACT, refList.map(_.bits.bankAddr)))
-  val actRow  = Mux(policyBankRR, rrRow, PriorityMux(entryWantsACT, refList.map(_.bits.rowAddr)))
+  val actPC   = Mux(policyBankRR, rrPC, PriorityMux(entryWantsACT, rowList.map(_.bits.pcAddr)))
+  val actBank = Mux(policyBankRR, rrBank, PriorityMux(entryWantsACT, rowList.map(_.bits.bankAddr)))
+  val actRow  = Mux(policyBankRR, rrRow, PriorityMux(entryWantsACT, rowList.map(_.bits.rowAddr)))
 
   val suggestAct = Mux(
     policyBankRR,
@@ -1394,6 +1675,7 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
   val suggestLateRefsbPRE = perBankRefresh && refsbPreLatePCs.orR &&
     !conflictsWithCol(lateRefsbPrePC, lateRefsbPreBank)
 
+  val rowIsDemandPre = WireInit(false.B) // statistics only
   when(!rowBusBusy) {
     when(suggestREF) {
       selectedRowCmd := cmd_ref
@@ -1419,6 +1701,7 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
       selectedRowCmd := cmd_pre
       rowPC          := prePC
       rowBank        := preBank
+      rowIsDemandPre := true.B
       rowPtr         := Cat(prePC, preBank) + 1.U
     }.elsewhen(suggestLateREFSB) {
       selectedRowCmd := cmd_refsb
@@ -1428,6 +1711,57 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
       selectedRowCmd := cmd_pre
       rowPC          := lateRefsbPrePC
       rowBank        := lateRefsbPreBank
+    }
+  }
+  if (hbmKey.hbm3) {
+    // JESD238B.01 Table 30 Note 9 (p.49): ACT is a 1.5-cycle command (R, F, R). On the falling edge of its second cycle only
+    // RNOP, a PREpb to a different bank or a PREab to the other PC may issue; REF / REFpb / ACT start on a rising edge.
+    // A PRE to the just-activated bank is impossible anyway (tRAS), so any legal PRE may use that slot.
+    when(rowBusBusy) {
+      when(suggestRefPRE) {
+        selectedRowCmd := cmd_pre
+        rowPC          := refPrePC
+        rowBank        := refPreBank
+      }.elsewhen(suggestRefsbPRE) {
+        selectedRowCmd := cmd_pre
+        rowPC          := refsbPrePC
+        rowBank        := refsbPreBank
+      }.elsewhen(suggestPre) {
+        selectedRowCmd := cmd_pre
+        rowPC          := prePC
+        rowBank        := preBank
+        rowIsDemandPre := true.B
+        rowPtr         := Cat(prePC, preBank) + 1.U
+      }.elsewhen(suggestLateRefsbPRE) {
+        selectedRowCmd := cmd_pre
+        rowPC          := lateRefsbPrePC
+        rowBank        := lateRefsbPreBank
+      }
+    }
+  }
+
+  if (hbmKey.hbm3) {
+    // HBM3 closed page: a READ that may not carry auto precharge (write recovery, Table 33 Note 7) leaves its row open with
+    // no entry left to close it, and closed-page entries never PRE on their own (mayPRE = false). Precharge any open bank
+    // with no ready entry once legal, in a row-bus slot nothing else uses (Ramulator2's ClosedCAP policy likewise injects
+    // an explicit PREpb when RDA/WRA timing is not met). Counted as a demand PRE. Open page: never.
+    val closeCands = Seq.tabulate(hbmKey.maxPseudoChannels, hbmKey.maxBanks) { (pc, b) =>
+      val t = pcStateTrackers(pc).io.pc
+      !io.openPagePolicy && t.banks(b).canPRE && t.canPRE && !anyReadyBanks(pc)(b) && !conflictsWithCol(pc.U, b.U)
+    }.flatten
+    val closePCs   = Seq.tabulate(hbmKey.maxPseudoChannels, hbmKey.maxBanks)((pc, _) => pc.U(hbmKey.pcBits.W)).flatten
+    val closeBanks = Seq.tabulate(hbmKey.maxPseudoChannels, hbmKey.maxBanks)((_, b) => b.U(hbmKey.bankBits.W)).flatten
+    // Nothing above takes the row bus this cycle (same terms as the two priority chains; reading selectedRowCmd here
+    // would be a combinational loop)
+    val rowFree = Mux(rowBusBusy,
+      !(suggestRefPRE || suggestRefsbPRE || suggestPre || suggestLateRefsbPRE),
+      !(suggestREF || suggestREFSB || suggestRefPRE || suggestRefsbPRE || suggestAct || suggestPre || suggestLateREFSB ||
+        suggestLateRefsbPRE))
+    when(closeCands.reduce(_ || _) && rowFree) {
+      selectedRowCmd := cmd_pre
+      rowPC          := PriorityMux(closeCands, closePCs)
+      rowBank        := PriorityMux(closeCands, closeBanks)
+      rowIsDemandPre := true.B
     }
   }
 
@@ -1441,7 +1775,14 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
   }
 
   val otherReadyEntries = entriesStillReady.reduce { _ || _ }
-  val casAutoPRE        = Mux(io.openPagePolicy, false.B, memReqDone && !otherReadyEntries)
+  // HBM3: a READ only carries auto precharge when the bank's write recovery ends within tRTP (Table 33 Note 7)
+  def apReadOK: Bool = Mux1H(UIntToOH(colPC), pcStateTrackers.map { pc =>
+    Mux1H(UIntToOH(colBank), pc.io.pc.banks.map(_.canAutoPreRead))
+  })
+  val casAutoPRE        =
+    if (hbmKey.hbm3) Mux(io.openPagePolicy, false.B,
+      memReqDone && !otherReadyEntries && (columnArbiter.io.out.bits.xaction.isWrite || apReadOK))
+    else Mux(io.openPagePolicy, false.B, memReqDone && !otherReadyEntries)
 
   refUpdates.foreach({ ref =>
     // Row-bus effects on pending references
@@ -1462,23 +1803,26 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
     }
   })
 
-  val newRefColBankMatch = newReference.bits.addrMatch(colPC, colBank)
-  val newRefRowActMatch  = newReference.bits.addrMatch(rowPC, rowBank, Some(cmdRow))
-  val newRefRowBankMatch = newReference.bits.addrMatch(rowPC, rowBank)
-  newReference.bits.isReady :=
-    selectedRowCmd === cmd_act && newRefRowActMatch ||
-      (rowHitsInPC(newReference.bits.pcAddr) & newReference.bits.bankAddrOH).orR &&
-      !(memReqDone && casAutoPRE && newRefColBankMatch) &&
-      !(selectedRowCmd === cmd_pre && newRefRowBankMatch)
+  arrivals.foreach { newReference =>
+    val rowHitsInPC        = rowHitsInPCFor(newReference.bits)
+    val newRefColBankMatch = newReference.bits.addrMatch(colPC, colBank)
+    val newRefRowActMatch  = newReference.bits.addrMatch(rowPC, rowBank, Some(cmdRow))
+    val newRefRowBankMatch = newReference.bits.addrMatch(rowPC, rowBank)
+    newReference.bits.isReady :=
+      selectedRowCmd === cmd_act && newRefRowActMatch ||
+        (rowHitsInPC(newReference.bits.pcAddr) & newReference.bits.bankAddrOH).orR &&
+        !(memReqDone && casAutoPRE && newRefColBankMatch) &&
+        !(selectedRowCmd === cmd_pre && newRefRowBankMatch)
 
-  newReference.bits.mayPRE :=
-    Mux(
-      io.openPagePolicy,
-      newRefColBankMatch && memReqDone && !otherReadyEntries ||
-        !bankHasReadyEntries(Cat(newReference.bits.pcAddr, newReference.bits.bankAddr)) &&
-        !(selectedRowCmd === cmd_pre && newRefRowBankMatch),
-      false.B,
-    )
+    newReference.bits.mayPRE :=
+      Mux(
+        io.openPagePolicy,
+        newRefColBankMatch && memReqDone && !otherReadyEntries ||
+          !bankHasReadyEntries(Cat(newReference.bits.pcAddr, newReference.bits.bankAddr)) &&
+          !(selectedRowCmd === cmd_pre && newRefRowBankMatch),
+        false.B,
+      )
+  }
 
   when(memReqDone) {
     bankHasReadyEntries(Cat(colPC, colBank)) := otherReadyEntries
@@ -1487,8 +1831,10 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
     bankHasReadyEntries(Cat(rowPC, rowBank)) := true.B
   }
 
-  when(newReference.bits.isReady & newReference.fire) {
-    bankHasReadyEntries(Cat(newReference.bits.pcAddr, newReference.bits.bankAddr)) := true.B
+  arrivals.foreach { newReference =>
+    when(newReference.bits.isReady & newReference.fire) {
+      bankHasReadyEntries(Cat(newReference.bits.pcAddr, newReference.bits.bankAddr)) := true.B
+    }
   }
 
   val rowPCOH        = UIntToOH(rowPC)
@@ -1509,6 +1855,7 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
     tracker.io.colBankGroupOH   := colBankGroupOH
     tracker.io.cmdRow           := cmdRow
     tracker.io.autoPRE          := casAutoPRE
+    tracker.io.preLate          := (if (hbmKey.hbm3) rowBusBusy && selectedRowCmd === cmd_pre else false.B)
     tracker.io.perBankRefresh   := perBankRefresh
     tracker.io.refsbIdleFirst   := io.refsbIdleFirst
     tracker.io.refsbMaxPostponed := io.refsbMaxPostponed
@@ -1522,6 +1869,7 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
 
     tracker.io.timings := timings
     tracker.io.tCCDR.zip(io.tCCDR).foreach { case (t, r) => t := r }
+    tracker.io.hbm3Timings.zip(io.hbm3Timings).foreach { case (t, r) => t := r }
     tracker.io.tCycle  := tCycle
   }
 
@@ -1534,9 +1882,162 @@ class HBMChannelScheduler(cfg: HBMModelConfig, chIdx: Int)(implicit p: Parameter
   backend.io.newWrite.bits  := WriteResponseMetaData(p(NastiKey), columnArbiter.io.out.bits.xaction)
   backend.io.newWrite.valid := memReqDone && columnArbiter.io.out.bits.xaction.isWrite
   backend.io.writeLatency   := 1.U
+  io.split.foreach { sp =>
+    // Posted writes: acknowledge on entry to the write queue
+    val wr = newWriteReference.get
+    when(sp.posted) {
+      backend.io.newWrite.valid := io.newWriteReference.get.valid && buffers(1).io.enq.ready
+      backend.io.newWrite.bits  := WriteResponseMetaData(p(NastiKey), wr.bits.xaction)
+      wr.valid                      := io.newWriteReference.get.valid && backend.io.newWrite.ready
+      io.newWriteReference.get.ready := wr.ready && backend.io.newWrite.ready
+    }
+
+    // Per-PC write-drain state
+    val nPC   = hbmKey.maxPseudoChannels
+    val rds   = Seq.tabulate(nPC)(pc => PopCount(buffers(0).io.entries.map(e => e.valid && e.bits.pcAddrOH(pc))))
+    val wrs   = Seq.tabulate(nPC)(pc => PopCount(buffers(1).io.entries.map(e => e.valid && e.bits.pcAddrOH(pc))))
+    val rdAll = rds.reduce(_ +& _)
+    val wrAll = wrs.reduce(_ +& _)
+    val full  = io.newWriteReference.get.valid && !buffers(1).io.enq.ready
+    Seq.tabulate(nPC) { pc =>
+      val rd        = Mux(sp.channelScope, rdAll, rds(pc))
+      val wr        = Mux(sp.channelScope, wrAll, wrs(pc))
+      val drain     = drainMode.get(pc)
+      val casW      = colValid && columnArbiter.io.out.bits.xaction.isWrite && (sp.channelScope || colPC === pc.U)
+      val issued    = RegInit(0.U(16.W))
+      val sinceWr   = RegInit(0.U(16.W)) // cycles the pending writes have waited without a write CAS
+      val sinceRd   = RegInit(0.U(16.W)) // cycles without a pending read
+      when(casW || wr === 0.U) { sinceWr := 0.U }.elsewhen(!sinceWr.andR) { sinceWr := sinceWr + 1.U }
+      when(rd =/= 0.U) { sinceRd := 0.U }.elsewhen(!sinceRd.andR) { sinceRd := sinceRd + 1.U }
+      val enter = wr =/= 0.U && (wr >= sp.wrHigh || full || sp.timeout =/= 0.U && sinceWr >= sp.timeout ||
+        sp.idleDrain && rd === 0.U && sinceRd >= sp.idleWait)
+      val exit  = wr === 0.U || rd =/= 0.U && issued >= sp.batchMin &&
+        (wr <= sp.wrLow || sp.batchMax =/= 0.U && issued >= sp.batchMax)
+      when(!drain) {
+        issued := 0.U
+        when(enter) { drain := true.B }
+      }.otherwise {
+        when(casW && !issued.andR) { issued := issued + 1.U }
+        when(exit) { drain := false.B }
+      }
+    }
+  }
 
   io.completedWrite <> backend.io.completedWrite
   io.completedRead  <> backend.io.completedRead
+
+  // ------------------------------------------------------------------
+  // Statistics (observation only; no effect on scheduling)
+  // ------------------------------------------------------------------
+  val rowCmdIssued = (if (hbmKey.hbm3) true.B else !rowBusBusy) && selectedRowCmd =/= cmd_nop
+  io.stats.nRD         := HBMStatCounter(selectedColCmd === cmd_casr)
+  io.stats.nWR         := HBMStatCounter(selectedColCmd === cmd_casw)
+  io.stats.nCASAP      := HBMStatCounter(memReqDone && casAutoPRE)
+  io.stats.nACT        := HBMStatCounter(rowCmdIssued && selectedRowCmd === cmd_act)
+  io.stats.nPREdemand  := HBMStatCounter(rowCmdIssued && selectedRowCmd === cmd_pre && rowIsDemandPre)
+  io.stats.nPRErefresh := HBMStatCounter(rowCmdIssued && selectedRowCmd === cmd_pre && !rowIsDemandPre)
+  io.stats.nREF        := HBMStatCounter(rowCmdIssued && selectedRowCmd === cmd_ref)
+  io.stats.nREFSB      := HBMStatCounter(rowCmdIssued && selectedRowCmd === cmd_refsb)
+
+  val bankActiveBits = pcStateTrackers.map { pc => VecInit(pc.io.pc.banks.map(_.state === bank_active)).asUInt }
+  def arrOpen(r: HBMEntry) = (Mux1H(r.pcAddrOH, bankActiveBits) & r.bankAddrOH).orR
+  def arrCount(f: HBMEntry => Bool): UInt =
+    if (arrivals.size == 1) HBMStatCounter(newReference.fire && f(newReference.bits))
+    else {
+      val c = RegInit(0.U(32.W))
+      c := c + RegNext(PopCount(arrivals.map(a => a.fire && f(a.bits))), 0.U)
+      c
+    }
+  io.stats.arrHit      := arrCount(r => r.isReady)
+  io.stats.arrEmpty    := arrCount(r => !r.isReady && !arrOpen(r))
+  io.stats.arrConflict := arrCount(r => !r.isReady && arrOpen(r))
+
+  val youngerHit       = refList.zip(isOldest).map { case (e, o) => e.valid && e.bits.isReady && !o }.reduce(_ || _)
+  val oldestMiss       = refList.zip(isOldest).map { case (e, o) => o && !e.bits.isReady }.reduce(_ || _)
+  val oldestCanCAS     = casCandidate.zip(isOldest).map { case (c, o) => c && o }.reduce(_ || _)
+  val youngerCanCAS    = casCandidate.zip(isOldest).map { case (c, o) => c && !o }.reduce(_ || _)
+  val chosenWasOldest  = VecInit(isOldest)(columnArbiter.io.chosen)
+  io.stats.casReordered        := HBMStatCounter(colValid && !chosenWasOldest)
+  io.stats.hitBehindMissCycles := HBMStatCounter(oldestMiss && youngerHit)
+  io.stats.bypassableCycles    := HBMStatCounter(!oldestCanCAS && youngerCanCAS)
+
+  val windowOcc = PopCount(refList.map(_.valid))
+  io.stats.winOcc.zipWithIndex.foreach { case (c, k) => c := HBMStatCounter(windowOcc === k.U) }
+
+  if (cfg.schedTrace) {
+    val nReady = PopCount(refList.map(r => r.valid && r.bits.isReady))
+    val nLegal = PopCount(casLegal)
+    val chosen = columnArbiter.io.chosen
+    // Valid entries older than the chosen one (same queue only, with split queues)
+    val older  = PopCount(refList.zipWithIndex.map { case (r, i) =>
+      r.valid && i.U < chosen && r.bits.xaction.isWrite === columnArbiter.io.out.bits.xaction.isWrite
+    })
+    val olderAll = PopCount(refList.zipWithIndex.map { case (r, i) => r.valid && i.U < chosen })
+    val olderMiss = PopCount(refList.zipWithIndex.map { case (r, i) => r.valid && i.U < chosen && !r.bits.isReady })
+    val count = PopCount(refList.map(_.valid))
+    when(colValid) {
+      printf(
+        "HBMCAS,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+        tCycle, columnArbiter.io.out.bits.xaction.id, columnArbiter.io.out.bits.xaction.isWrite, colPC, colBank,
+        olderAll, older, olderMiss, count, nReady, nLegal,
+      )
+    }
+    def acc(inc: UInt): UInt = { val r = RegInit(0.U(48.W)); r := r + inc; r }
+    val sumOcc   = acc(count)
+    val sumReady = acc(nReady)
+    val sumLegal = acc(nLegal)
+    val sumHitCand = acc(PopCount(refList.zip(isOldest).map { case (r, o) => r.valid && r.bits.isReady && !o }))
+    val rowBusUsed = acc((rowBusBusy || selectedRowCmd =/= cmd_nop).asUInt)
+    val colBusUsed = acc(colValid.asUInt)
+    // Why each PC's data bus has no line this cycle (one line holds the bus tCCDS cycles)
+    val perPC = Seq.tabulate(hbmKey.maxPseudoChannels) { pc =>
+      val tr    = pcStateTrackers(pc).io.pc
+      val here  = refList.map(r => r.valid && r.bits.pcAddrOH(pc))
+      val busy  = RegInit(0.U(16.W))
+      val cas   = colValid && colPC === pc.U
+      when(cas) { busy := timings.tCCDS - 1.U }.elsewhen(busy =/= 0.U) { busy := busy - 1.U }
+      val open  = !cas && busy === 0.U
+      val ready = refList.zip(here).map { case (r, h) => h && r.bits.isReady }
+      val canR  = VecInit(tr.banks.map(_.canCASR)).asUInt
+      val canW  = VecInit(tr.banks.map(_.canCASW)).asUInt
+      val bankOk = refList.zip(ready).map { case (r, x) =>
+        x && (Mux(r.bits.xaction.isWrite, canW, canR) & r.bits.bankAddrOH).orR
+      }
+      val bgOk = refList.zip(bankOk).map { case (r, x) =>
+        x && (Mux(r.bits.xaction.isWrite, tr.bgCanCASW.asUInt, tr.bgCanCASR.asUInt) & r.bits.bankGroupAddrOH).orR
+      }
+      val pcOk = refList.zip(bankOk).map { case (r, x) => x && Mux(r.bits.xaction.isWrite, tr.canCASW, tr.canCASR) }
+      val legalHere  = refList.zip(casLegal).map { case (r, l) => l && r.bits.pcAddrOH(pc) }
+      val actLegal   = refList.zip(here).map { case (r, h) => h && !r.bits.isReady && canLegallyACT(r.bits) }
+      val preLegal   = refList.zip(here).map { case (r, h) =>
+        h && !r.bits.isReady && canLegallyPRE(r.bits) }
+      val wantsBank  = refList.zip(here).map { case (r, h) =>
+        h && !r.bits.isReady && (VecInit(tr.banks.map(_.canACT)).asUInt & r.bits.bankAddrOH).orR }
+      val any = (x: Seq[Bool]) => x.reduce(_ || _)
+      val refPend = any(refList.zip(here).map { case (r, h) => h && pendingRefreshBlocks(r.bits) })
+      val cats = Seq(
+        (cas || busy =/= 0.U),                 // 0 data
+        !any(here),                            // 1 empty: no request for this PC in the window
+        any(legalHere),                        // 2 legal CAS exists (column bus given to the other PC, or drain mode)
+        any(bgOk) && !any(pcOk),               // 3 read/write turnaround
+        any(bankOk) && any(pcOk),              // 4 same-bank-group tCCDL (or a mix of 3 and tCCDL)
+        any(bankOk),                           // 5 turnaround and bank group both
+        any(ready) && refPend,                 // 6 row open, refresh pending
+        any(ready),                            // 7 row open, bank column timing (tRCD)
+        refPend && !any(actLegal) && !any(preLegal), // 8 refresh
+        any(actLegal) || any(preLegal),        // 9 row command legal but the row bus or policy gave it to another
+        any(wantsBank),                        // 10 ACT held by tRRD / tFAW / row-bus ACT second cycle
+        true.B,                                // 11 bank row timing (tRP, tRC, tRAS, tRTP, tWR)
+      )
+      val first = cats.scanLeft(false.B)(_ || _).init.zip(cats).map { case (before, c) => !before && c }
+      (first.map(f => acc(f.asUInt)), acc(Mux(open, 1.U, 0.U)))
+    }
+    when(tCycle(9, 0) === 0.U) {
+      printf("HBMSTAT,%d,%d,%d,%d,%d,%d,%d", tCycle, sumOcc, sumReady, sumLegal, sumHitCand, rowBusUsed, colBusUsed)
+      perPC.foreach { case (c, _) => c.foreach(x => printf(",%d", x)) }
+      printf("\n")
+    }
+  }
 
   // Dump both command streams (pseudo channel printed in the rank position).
   // Row bus: activate / precharge / refresh / refsb; column bus: read / write.
@@ -1576,7 +2077,7 @@ class HBMModel(cfg: HBMModelConfig)(implicit p: Parameters)
     extends TimingModel(cfg)(p)
     with HasDRAMMASConstants {
 
-  val longName = "HBM2 Pseudo-Channel First-Ready FCFS MAS"
+  val longName = if (cfg.hbmKey.hbm3) "HBM3 Pseudo-Channel First-Ready FCFS MAS" else "HBM2 Pseudo-Channel First-Ready FCFS MAS"
   def printTimingModelGenerationConfig: Unit = {}
 
   /** ************************** CHISEL BEGINS ********************************
@@ -1588,7 +2089,10 @@ class HBMModel(cfg: HBMModelConfig)(implicit p: Parameters)
 
   // Shared front-end: the single AXI4 port bounds request-acceptance
   // bandwidth to one transaction per cycle regardless of channel count.
-  val xactionScheduler = Module(new UnifiedFIFOXactionScheduler(p(NastiKey), cfg.transactionQueueDepth, cfg))
+  val xactionScheduler = cfg.splitRW match {
+    case None    => Module(new UnifiedFIFOXactionScheduler(p(NastiKey), cfg.transactionQueueDepth, cfg))
+    case Some(_) => Module(new SplitFIFOXactionScheduler(p(NastiKey), cfg.transactionQueueDepth / 2, cfg))
+  }
   xactionScheduler.io.req          <> nastiReq
   xactionScheduler.io.pendingAWReq := pendingAWReq.value
   xactionScheduler.io.pendingWReq  := pendingWReq.value
@@ -1619,6 +2123,7 @@ class HBMModel(cfg: HBMModelConfig)(implicit p: Parameters)
 
     channel.io.timings             := io.mmReg.hbmTimings
     channel.io.tCCDR.zip(io.mmReg.tCCDR).foreach { case (c, r) => c := r }
+    channel.io.hbm3Timings.zip(io.mmReg.hbm3Timings).foreach { case (c, r) => c := r }
     channel.io.openPagePolicy      := io.mmReg.openPagePolicy
     channel.io.perBankRefresh      := io.mmReg.perBankRefresh
     channel.io.refsbIdleFirst      := io.mmReg.refsbIdleFirst
@@ -1628,14 +2133,37 @@ class HBMModel(cfg: HBMModelConfig)(implicit p: Parameters)
     channel.io.refsbLRU            := io.mmReg.refsbLRU
     channel.io.refsbAgeScale       := io.mmReg.refsbAgeScale
     channel.io.schedulerWindowSize := io.mmReg.schedulerWindowSize
-    channel.io.schedPolicy         := io.mmReg.schedPolicy
-    channel.io.rowHitCap           := io.mmReg.rowHitCap
     channel.io.pcsInUse            := io.mmReg.pcAddr.maskToOH()
     channel.io.backendLatency      := io.mmReg.backendLatency
     channel.io.tCycle              := tCycle
+    channel.io.schedPolicy         := io.mmReg.schedPolicy
+    channel.io.rowHitCap           := io.mmReg.rowHitCap
+    channel.io.split.zip(io.mmReg.split).foreach { case (c, r) => c := r }
+    io.mmReg.chStats(i)            := channel.io.stats
+    io.mmReg.frontStats.dispatched(i) := HBMStatCounter(channel.io.newReference.fire)
   }
   newReference.ready                    := VecInit(channels.map(_.io.newReference.ready))(chSel)
   xactionScheduler.io.nextXaction.ready := newReference.ready
+  io.mmReg.frontStats.holBlockedCycles  := HBMStatCounter(newReference.valid && !newReference.ready)
+
+  // Split queues: writes have their own FIFO and dispatch path
+  val newWriteReference = xactionScheduler match {
+    case split: SplitFIFOXactionScheduler =>
+      val w   = Wire(Decoupled(new HBMEntry(p(NastiKey), cfg)))
+      w.valid := split.nextWrite.valid
+      w.bits.decode(split.nextWrite.bits, io.mmReg)
+      w.bits.isReady := false.B
+      w.bits.mayPRE  := false.B
+      val sel = io.mmReg.chAddr.map(_.getSubAddr(split.nextWrite.bits.addr)).getOrElse(0.U)
+      channels.zipWithIndex.foreach { case (channel, i) =>
+        channel.io.newWriteReference.get.valid := w.valid && sel === i.U
+        channel.io.newWriteReference.get.bits  := w.bits
+      }
+      w.ready               := VecInit(channels.map(_.io.newWriteReference.get.ready))(sel)
+      split.nextWrite.ready := w.ready
+      Some((w, split.nextWrite.bits.addr))
+    case _                                => None
+  }
 
   // --------------------------------------------------------------------
   // Optional request trace (cfg.requestTrace): one CSV line per memory
@@ -1660,6 +2188,15 @@ class HBMModel(cfg: HBMModelConfig)(implicit p: Parameters)
         newReference.bits.bankAddr,
         newReference.bits.rowAddr,
       )
+    }
+    newWriteReference.foreach { case (w, addr) =>
+      when(w.fire) {
+        printf(
+          "HBMREQ,%d,%d,%x,%d,%d,%d,%d,%d,%d,%x\n",
+          tCycle, w.bits.xaction.isWrite, addr, w.bits.xaction.id, w.bits.xaction.len, reportCh, w.bits.pcAddr,
+          w.bits.bankGroupAddr, w.bits.bankAddr, w.bits.rowAddr,
+        )
+      }
     }
   }
 
