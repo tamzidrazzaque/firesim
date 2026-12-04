@@ -185,8 +185,9 @@ abstract class TimingModel(val cfg: BaseConfig)(implicit val p: Parameters)
       }
 
       // Append the largest UInt representable to the end of the Seq to catch remaining cases
-      bindHistograms(readOutstandingHistogram, binMaximums, pendingReads.value)
-      bindHistograms(writeOutstandingHistogram, binMaximums, pendingAWReq.value)
+      // (the final bin previously never counted: the zip above dropped it)
+      bindHistograms(readOutstandingHistogram, binMaximums :+ Int.MaxValue, pendingReads.value)
+      bindHistograms(writeOutstandingHistogram, binMaximums :+ Int.MaxValue, pendingAWReq.value)
       io.mmReg.readOutstandingHistogram  := readOutstandingHistogram
       io.mmReg.writeOutstandingHistogram := writeOutstandingHistogram
   }

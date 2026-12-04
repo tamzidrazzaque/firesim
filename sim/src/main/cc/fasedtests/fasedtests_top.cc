@@ -57,11 +57,14 @@ fasedtests_top_t::fasedtests_top_t(simif_t &simif,
 
   // Add functions you'd like to periodically invoke on a paused simulator here.
   if (profile_interval) {
-    register_task(0, [&] {
+    // Capture the interval by value: the constructor-local std::optional is gone once the constructor returns, and
+    // reading it through the reference crashed the simulation at random (or wrote only the first and last sample).
+    const uint64_t interval = *profile_interval;
+    register_task(0, [&registry, interval] {
       for (auto *mod : registry.get_bridges<FASEDMemoryTimingModel>()) {
         mod->profile();
       }
-      return *profile_interval;
+      return interval;
     });
   }
 }
