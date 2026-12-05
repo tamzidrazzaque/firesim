@@ -1214,7 +1214,10 @@ class HBMPseudoChannelStateTracker(key: HBMOrganizationParams)
     // bank-group ACT counters hold exactly those spacings (they also hold REFpb->REFpb / REFpb->ACT = tRREFD and REFab tRFC).
     val refsbGroupCanACT = Mux1H(UIntToOH(selRefsbBank(key.bankGroupBits - 1, 0)), bgNextLegalACT.map(_.io.idle))
     val actIdleLastCycle   = RegNext(nextLegalACT.io.idle, true.B)
-    val groupIdleLastCycle = RegNext(refsbGroupCanACT, true.B)
+    // Register every group's counter and index it with this cycle's REFpb bank: idle-first refresh can move the chosen bank
+    // to another bank group from one cycle to the next, and a registered refsbGroupCanACT would then hold the old group's bit.
+    val groupsIdleLastCycle = RegNext(VecInit(bgNextLegalACT.map(_.io.idle)), VecInit(Seq.fill(bgNextLegalACT.size)(true.B)))
+    val groupIdleLastCycle  = Mux1H(UIntToOH(selRefsbBank(key.bankGroupBits - 1, 0)), groupsIdleLastCycle)
     io.pc.canREFSB := nextLegalREFSB.io.idle && refsbBankCanACT && tFAWcheck.io.enq.ready && nextLegalACT.io.idle && refsbGroupCanACT &&
       actIdleLastCycle && groupIdleLastCycle
     // Round-robin sets: no REFpb within tRFCpb after the last REFpb of a set (p.63, Table 35 Note 3). idle-first already does this.
