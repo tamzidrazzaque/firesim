@@ -117,8 +117,10 @@ module tb_top;
 `else
     rpc_dram_model #(
         .TCK_PS(TCK), .TDQSCK_PS(`TDQSCK_PS), .REF_ROWS_SIM(REF_ROWS), .TREFI_SIM_PS(100000),
+        .TREFI_LP_SIM_PS(200000),   // REFOP=01 (LP): scaled like the rest of the refresh
         .TRESET_PS(100 * TCK), .TZQINIT_PS(80 * TCK), .VERBOSE(0),
-        .TDPD_PS(2000 * TCK), .TINIT_PS(1000 * TCK)
+        .TDPD_PS(2000 * TCK), .TINIT_PS(1000 * TCK),
+        .TPWRUP_NS(100 * TCK / 1000.0)   // controller waits PWRUP_CYC=200 cycles (scaled 200 us); xsim GSR delays CK ~100ns
     ) mem (
         .clk_p(rpc_clk_p), .clk_n(rpc_clk_n), .cs_n(rpc_cs_n), .stb(rpc_stb),
         .db(rpc_db), .dqs_p(rpc_dqs_p), .dqs_n(rpc_dqs_n));

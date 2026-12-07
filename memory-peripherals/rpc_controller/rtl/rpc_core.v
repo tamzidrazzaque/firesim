@@ -120,6 +120,7 @@ module rpc_core #(
     localparam [2:0]   CL_CODE = (CL == 8) ? 3'b000 : (CL == 10) ? 3'b001 : (CL == 11) ? 3'b010 : 3'b110;
     localparam integer NBUB    = (CL <= 4) ? 0 : (CL <= 12) ? 1 : 2;        // Table 3-1
     localparam integer POST    = (CL == 3) ? 1 : 5;                         // tWPST 0.5 / 4.5 tCK
+    // before MRS the DRAM is at its default CL=8, so init packets need the 4.5 tCK postamble
     localparam integer GX      = (TDQSCK_MAX_PS + TCK_PS - 1) / TCK_PS + 1; // read gate tail
     localparam integer TBESL_R = 9, TBESL_W = 11;
     localparam integer DP      = 5;    // parallel decision lead (phase 3 -> phase 0)
@@ -863,7 +864,7 @@ module rpc_core #(
             end
             // DQS
             if (par_tog | wpre | wm0 | wm1 | wr_beat) begin
-                p_dqs_oe <= 1'b1; p_dqs_r <= 1'b1; p_dqs_f <= 1'b0; dqs_post <= POST;
+                p_dqs_oe <= 1'b1; p_dqs_r <= 1'b1; p_dqs_f <= 1'b0; dqs_post <= init_done ? POST : 3'd5;
             end else if (dqs_post != 0) begin
                 p_dqs_oe <= 1'b1; p_dqs_r <= 1'b0; p_dqs_f <= 1'b0; dqs_post <= dqs_post - 3'd1;
             end else begin
